@@ -104,9 +104,18 @@ type
 /// missing.</summary>
 procedure LoadGraphicsLibraries;
 
+// The desktop launcher also works in applications that never use Cairo.
+procedure LoadGLib;
+
+procedure LoadPDFLibrary;
+
 procedure RefreshApplicationFonts;
 
 var
+  cairo_pdf_surface_create_for_stream: function(Writer, Closure: Pointer; W, H: Double): Pointer; cdecl;
+  cairo_surface_finish: procedure(Surface: Pointer); cdecl;
+  cairo_surface_reference: function(Surface: Pointer): Pointer; cdecl;
+  cairo_show_page: procedure(Cr: Pointer); cdecl;
   cairo_image_surface_create: function(Format, Width, Height: Integer): Pointer; cdecl;
   cairo_image_surface_create_for_data: function(Data: Pointer; Format, Width, Height, Stride: Integer): Pointer; cdecl;
   cairo_surface_destroy: procedure(Surface: Pointer); cdecl;
@@ -210,6 +219,11 @@ var
   gdk_pixbuf_save_to_bufferv: function(Pixbuf: Pointer; Buffer: PPointer; Size: PNativeUInt; Format: PAnsiChar; Keys, Values: Pointer; Error: PPointer): Integer; cdecl;
   g_signal_connect_data: function(Instance: Pointer; Signal: PAnsiChar; Handler, Data, DestroyData: Pointer; Flags: Integer): NativeUInt; cdecl;
   g_object_unref: procedure(Obj: Pointer); cdecl;
+  g_spawn_sync: function(WorkingDir: PAnsiChar; Argv, Envp: PPAnsiChar; Flags: Integer; Setup, Data: Pointer; Stdout, Stderr: PPAnsiChar; Status: PInteger; Error: PPointer): Integer; cdecl;
+  g_get_environ: function: PPAnsiChar; cdecl;
+  g_environ_setenv: function(Env: PPAnsiChar; Key, Value: PAnsiChar; Overwrite: Integer): PPAnsiChar; cdecl;
+  g_strfreev: procedure(Values: PPAnsiChar); cdecl;
+  g_spawn_async: function(WorkingDir: PAnsiChar; Argv, Envp: PPAnsiChar; Flags: Integer; Setup, Data, ChildPid: Pointer; Error: PPointer): Integer; cdecl;
   g_free: procedure(Data: Pointer); cdecl;
   g_error_free: procedure(Error: Pointer); cdecl;
 
@@ -229,26 +243,64 @@ var
   H_gobject: NativeUInt = 0;
   H_glib: NativeUInt = 0;
 
+procedure OpenLibrary(var Handle: NativeUInt; const Name: UTF8String);
+begin
+  if Handle = 0 then
+    Handle := dlopen(PAnsiChar(Name), RTLD_NOW);
+  if Handle = 0 then
+    raise Exception.Create('FireLinux: cannot load ' + string(Name) + ': ' + string(UTF8String(dlerror)));
+end;
+
+function Sym(Handle: NativeUInt; const Name: UTF8String): Pointer;
+begin
+  Result := dlsym(Handle, PAnsiChar(Name));
+  if Result = nil then
+    raise Exception.Create('FireLinux: missing graphics function ' + string(Name));
+end;
+
+procedure LoadGLib;
+begin
+  GLock.Acquire;
+  try
+    if not Assigned(g_spawn_async) then
+    begin
+      OpenLibrary(H_glib, 'libglib-2.0.so.0');
+      g_free := Sym(H_glib, 'g_free');
+      g_error_free := Sym(H_glib, 'g_error_free');
+      g_spawn_sync := Sym(H_glib, 'g_spawn_sync');
+      g_get_environ := Sym(H_glib, 'g_get_environ');
+      g_environ_setenv := Sym(H_glib, 'g_environ_setenv');
+      g_strfreev := Sym(H_glib, 'g_strfreev');
+      g_spawn_async := Sym(H_glib, 'g_spawn_async');
+    end;
+  finally
+    GLock.Release;
+  end;
+end;
+
+// Keep the PDF backend optional for display-only Cairo installations.
+procedure LoadPDFLibrary;
+begin
+  LoadGraphicsLibraries;
+  GLock.Acquire;
+  try
+    if not Assigned(cairo_pdf_surface_create_for_stream) then
+    begin
+      cairo_surface_reference := Sym(H_cairo, 'cairo_surface_reference');
+      cairo_surface_finish := Sym(H_cairo, 'cairo_surface_finish');
+      cairo_show_page := Sym(H_cairo, 'cairo_show_page');
+      cairo_pdf_surface_create_for_stream := Sym(H_cairo, 'cairo_pdf_surface_create_for_stream');
+    end;
+  finally
+    GLock.Release;
+  end;
+end;
+
 procedure LoadGraphicsLibraries;
-
-  procedure OpenLibrary(var Handle: NativeUInt; const Name: UTF8String);
-  begin
-    if Handle = 0 then
-      Handle := dlopen(PAnsiChar(Name), RTLD_NOW);
-    if Handle = 0 then
-      raise Exception.Create('FireLinux: cannot load ' + string(Name) + ': ' + string(UTF8String(dlerror)));
-  end;
-
-  function Sym(Handle: NativeUInt; const Name: UTF8String): Pointer;
-  begin
-    Result := dlsym(Handle, PAnsiChar(Name));
-    if Result = nil then
-      raise Exception.Create('FireLinux: missing graphics function ' + string(Name));
-  end;
-
 begin
   if GLoaded then
     Exit;
+  LoadGLib;
   GLock.Acquire;
   try
     if GLoaded then
@@ -363,9 +415,6 @@ begin
     OpenLibrary(H_gobject, 'libgobject-2.0.so.0');
     g_signal_connect_data := Sym(H_gobject, 'g_signal_connect_data');
     g_object_unref := Sym(H_gobject, 'g_object_unref');
-    OpenLibrary(H_glib, 'libglib-2.0.so.0');
-    g_free := Sym(H_glib, 'g_free');
-    g_error_free := Sym(H_glib, 'g_error_free');
     GLoaded := True;
   finally
     GLock.Release;

@@ -16,7 +16,8 @@ uses
   FireLinux.Xkb, FireLinux.Log, FireLinux.Dialogs, FireLinux.SystemFont,
   FireLinux.Frame, FireLinux.OpenGL, FMX.Controls, FMX.Text,
   FireLinux.X11.DragDrop, FireLinux.X11.InputMethod, FireLinux.Clipboard,
-  FireLinux.Ime;
+  FireLinux.Ime, FireLinux.X11.RandR, FireLinux.X11.Touch, FireLinux.Input,
+  System.Messaging, FireLinux.Desktop, FireLinux.X11.Desktop;
 
 type
   TXDragService = class(TInterfacedObject, IFMXDragDropService)
@@ -34,11 +35,12 @@ type
     NativeAncestors: TArray<TXID>;
     OriginDirty: Boolean;
     CreateInfo: TFmuxCreateStruct;
+    Input: IWindowInput;
     Bounds: TRectF;
     Visible, Dirty, Painting, FullScreen: Boolean;
     State: TFmuxWindowState;
     Pixels: TArray<Cardinal>;
-    PixelWidth, PixelHeight: Integer;
+    PixelWidth, PixelHeight, DeviceWidth, DeviceHeight: Integer;
     GC: Pointer;
     Visual: Pointer;
     Depth: Integer;
@@ -108,8 +110,14 @@ const
 var
   GDisplay: Pointer;
   GScreen: Integer;
+  GRandR: TXRandR;
+  GTouch: TXTouch;
+  GMonitors: TXMonitors;
+  GScale: Single = 1;
+  GLayoutDirty: Boolean;
+  GResources, GWorkAreaAtom, GDesktopAtom: TXID;
   GScreenWidth, GScreenHeight: Cardinal;
-  GRoot, GSelectionWindow, GCursor: TXID;
+  GRoot, GSelectionWindow, GCursor, GDefaultCursor: TXID;
   GCursorShape: Cardinal;
   GWindows: TList<TXWindow>;
   GModal: TList<TXWindow>;
@@ -247,11 +255,28 @@ begin
   GOriginsDirty := True;
 end;
 
+function Device(Value: Single): Integer; inline;
+begin
+  Result := Round(Value * GScale);
+end;
+
+function Logical(Value: Integer): Integer; inline;
+begin
+  Result := Round(Value / GScale);
+end;
+
+function LogicalRect(const R: TRect): TRect;
+begin
+  Result := Rect(Logical(R.Left), Logical(R.Top), Logical(R.Right), Logical(R.Bottom));
+end;
+
 procedure SetClientOrigin(W: TXWindow; X, Y: Integer);
 var
   R: TRectF;
 begin
   W.OriginDirty := False;
+  X := Logical(X);
+  Y := Logical(Y);
   if (W.Bounds.Left = X) and (W.Bounds.Top = Y) then
     Exit;
   R := W.Bounds;
@@ -355,7 +380,11 @@ begin
     NewID := NewActive.ID;
   GActive := nil;
   if Alive(OldActive) then
-    OldActive.NotifyFrame;
+  begin
+    OldActive.Input.Cancel;
+    if SameWindow(OldActive, OldID) then
+      OldActive.NotifyFrame;
+  end;
   if GCompose <> nil then
     xkb_compose_state_reset(GCompose);
   if SameWindow(OldActive, OldID) and InputAllowed(OldActive) and Assigned(OldActive.CreateInfo.Activate) then
@@ -428,6 +457,7 @@ begin
   begin
     W.Parent := nil;
     W.Visible := False;
+    W.Input.Leave;
     UngrabPointer(W);
     XUnmapWindow(GDisplay, W.ID);
   end;
@@ -439,6 +469,64 @@ begin
   WlLog(TWlLogLevel.Warning, 'X11 error %d, request %d.%d, resource $%x',
     [Error.ErrorCode, Error.RequestCode, Error.MinorCode, Error.ResourceID]);
   Result := 0;
+end;
+
+procedure LoadLayout;
+var
+  Bytes: TBytes;
+  Typ: TXID;
+  Format, I: Integer;
+begin
+  GLayoutDirty := False;
+  Bytes := ReadXProperty(GDisplay, GRoot, GResources, Typ, Format);
+  GScale := DesktopScale(TEncoding.ASCII.GetString(Bytes));
+  GMonitors := GRandR.Monitors(GDisplay, GRoot);
+  if Length(GMonitors) = 0 then
+    GMonitors := [Rect(0, 0, GScreenWidth, GScreenHeight)];
+  for I := 0 to High(GMonitors) do
+    GMonitors[I] := LogicalRect(GMonitors[I]);
+end;
+
+procedure RefreshLayout;
+var
+  OldScale: Single;
+  Ref: TXWindowRef;
+  Form: TCommonCustomForm;
+  W: TXWindow;
+  R: TRectF;
+begin
+  OldScale := GScale;
+  LoadLayout;
+  Screen.UpdateDisplayInformation;
+  if OldScale = GScale then
+    Exit;
+  GImeSpotDirty := True;
+  for Ref in WindowSnapshot do
+  begin
+    W := Ref.Window;
+    if not SameWindow(W, Ref.ID) then
+      Continue;
+    // Keep WM geometry in device pixels when desktop DPI changes.
+    R := W.Bounds;
+    R.SetLocation(Round(R.Left * OldScale / GScale), Round(R.Top * OldScale / GScale));
+    R.Width := Max(1, Logical(W.DeviceWidth));
+    R.Height := Max(1, Logical(W.DeviceHeight));
+    W.Bounds := R;
+    W.Dirty := True;
+    if Assigned(W.CreateInfo.BoundsChanged) then
+      W.CreateInfo.BoundsChanged(W.CreateInfo.Data, R);
+    if not SameWindow(W, Ref.ID) then
+      Continue;
+    Form := TCommonCustomForm(W.CreateInfo.Data);
+    if (Form <> nil) and (Form.Handle <> nil) then
+    try
+      Form.RecreateResources;
+      if SameWindow(W, Ref.ID) then
+        TMessageManager.DefaultManager.SendMessage(nil, TScaleChangedMessage.Create(Form));
+    except
+      Application.HandleException(Form);
+    end;
+  end;
 end;
 
 procedure Connect;
@@ -465,6 +553,13 @@ begin
     if (XGetGeometry(GDisplay, GRoot, @Root, @X, @Y, @GScreenWidth, @GScreenHeight, @Border, @Depth) = 0) or
       (GScreenWidth = 0) or (GScreenHeight = 0) then
       raise Exception.Create('FireLinux: cannot read X11 screen geometry');
+    GResources := Atom('RESOURCE_MANAGER');
+    GDesktopAtom := Atom('_NET_CURRENT_DESKTOP');
+    GWorkAreaAtom := Atom('_NET_WORKAREA');
+    InitDesktop(GDisplay, GRoot);
+    GRandR.Initialize(GDisplay, GRoot);
+    GTouch.Initialize(GDisplay);
+    LoadLayout;
     GDnd := TXDragDrop.Create(GDisplay, GRoot, XDropHandler);
     GIme := TXInputMethod.Create(GDisplay, ForwardImeKey);
     GWindows := TList<TXWindow>.Create;
@@ -606,10 +701,10 @@ begin
   Painting := True;
   try
     Frame := Default(TRasterFrame);
-    Frame.Width := Max(1, Round(Bounds.Width));
-    Frame.Height := Max(1, Round(Bounds.Height));
+    Frame.Width := DeviceWidth;
+    Frame.Height := DeviceHeight;
     Frame.Stride := Frame.Width * 4;
-    Frame.Scale := 1;
+    Frame.Scale := GScale;
     if (PixelWidth <> Frame.Width) or (PixelHeight <> Frame.Height) then
     begin
       Pixels := nil;
@@ -622,21 +717,25 @@ begin
     if Transparent then
       FillChar(Data[0], Length(Data) * SizeOf(Cardinal), 0);
     Frame.Bits := @Data[0];
-    R := RectF(0, 0, Frame.Width, Frame.Height);
-    if IsCairoCanvas then
+    R := RectF(0, 0, Bounds.Width, Bounds.Height);
+    if not PaintOpenGLForm(Self, CreateInfo, @Frame, R) then
     begin
-      Context := CreateCairoFrame(Frame.Bits, Frame.Width, Frame.Height, Frame.Stride, 1);
-      try
-        CreateInfo.PaintCallback(CreateInfo.Data, Context, PRectFArray(@R), 1);
-        Frame.Drawn := True;
-      finally
-        DestroyCairoFrame(Context);
-      end;
-    end
-    else
-      CreateInfo.PaintCallback(CreateInfo.Data, @Frame, PRectFArray(@R), 1);
+      if IsCairoCanvas then
+      begin
+        Context := CreateCairoFrame(Frame.Bits, Frame.Width, Frame.Height, Frame.Stride, Frame.Scale);
+        try
+          CreateInfo.PaintCallback(CreateInfo.Data, Context, PRectFArray(@R), 1);
+          Frame.Drawn := True;
+        finally
+          DestroyCairoFrame(Context);
+        end;
+      end
+      else
+        CreateInfo.PaintCallback(CreateInfo.Data, @Frame, PRectFArray(@R), 1);
+    end;
     if not SameWindow(Self, WindowID) or not Frame.Drawn then
       Exit;
+    Input.DrawHint(@Frame);
     Image := XCreateImage(GDisplay, Visual, Depth,
       2, 0, nil, Frame.Width, Frame.Height, 32, 0);
     if Image = nil then
@@ -748,31 +847,32 @@ begin
     Result := Result or FmxwCapWindowMenu;
 end;
 
-function ScreenWorkArea: TRectF;
+function ScreenWorkArea(Index: Integer): TRectF;
 var
   Bytes, Desktop: TBytes;
   Typ: TXID;
-  Format, Index: Integer;
+  Format, Desk: Integer;
   Values: PXID;
   R: TRectF;
 begin
-  Result := RectF(0, 0, GScreenWidth, GScreenHeight);
-  Index := 0;
-  Desktop := ReadProperty(GRoot, Atom('_NET_CURRENT_DESKTOP'), Typ, Format);
+  Result := TRectF.Create(GMonitors[Index]);
+  Desk := 0;
+  Desktop := ReadProperty(GRoot, GDesktopAtom, Typ, Format);
   if (Typ = 6) and (Format = 32) and (Length(Desktop) >= SizeOf(TXID)) then
-    Index := Integer(PXID(@Desktop[0])^);
-  Bytes := ReadProperty(GRoot, Atom('_NET_WORKAREA'), Typ, Format);
-  if (Typ <> 6) or (Format <> 32) or (Index < 0) or
-    (Index >= Length(Bytes) div (4 * SizeOf(TXID))) then
+    Desk := Integer(PXID(@Desktop[0])^);
+  Bytes := ReadProperty(GRoot, GWorkAreaAtom, Typ, Format);
+  if (Typ <> 6) or (Format <> 32) or (Desk < 0) or
+    (Desk >= Length(Bytes) div (4 * SizeOf(TXID))) then
     Exit;
-  Values := PXID(@Bytes[Index * 4 * SizeOf(TXID)]);
-  R.Left := NativeInt(Values^);
+  Values := PXID(@Bytes[Desk * 4 * SizeOf(TXID)]);
+  R.Left := Integer(Values^);
   Inc(Values);
-  R.Top := NativeInt(Values^);
+  R.Top := Integer(Values^);
   Inc(Values);
-  R.Right := R.Left + NativeInt(Values^);
+  R.Right := R.Left + Cardinal(Values^);
   Inc(Values);
-  R.Bottom := R.Top + NativeInt(Values^);
+  R.Bottom := R.Top + Cardinal(Values^);
+  R := TRectF.Create(LogicalRect(R.Round));
   R.Intersect(Result);
   if not R.IsEmpty then
     Result := R;
@@ -929,7 +1029,7 @@ begin
     end;
     if not W.Visible or not InputAllowed(W) then
       Exit;
-    ScreenPoint := PointF(Point.X, Point.Y);
+    ScreenPoint := PointF(Point.X / GScale, Point.Y / GScale);
     Operation := TDragOperation.None;
     Form.DragOver(Drag, ScreenPoint, Operation);
     if not SameWindow(W, Window) then
@@ -1031,7 +1131,7 @@ begin
   end;
   if Spot.IsZero then
     Spot := PointF(GImeRect.Left, GImeRect.Bottom);
-  GIme.SetSpot(Spot.Round);
+  GIme.SetSpot(Point(Device(Spot.X), Device(Spot.Y)));
 end;
 
 procedure ApplyImeFormat(Data: Pointer; Cursor: Integer; const Attributes: TArray<TMarkedTextAttribute>);
@@ -1065,7 +1165,7 @@ begin
       FormatProc := ApplyImeFormat;
   end;
   GImeRect := Rect;
-  GIme.Enter(W.ID, StartProc, ChangedProc, CommitProc, Data, Point(Rect.Left, Rect.Bottom), FormatProc);
+  GIme.Enter(W.ID, StartProc, ChangedProc, CommitProc, Data, Point(Device(Rect.Left), Device(Rect.Bottom)), FormatProc);
   GImeSpotDirty := True;
   RefreshImeSpot;
   RefreshImeFocus;
@@ -1117,7 +1217,7 @@ begin
         begin
           GScreenWidth := Max(1, E.Configure.Width);
           GScreenHeight := Max(1, E.Configure.Height);
-          Screen.UpdateDisplayInformation;
+          GLayoutDirty := True;
           WlLog(TWlLogLevel.Debug, 'X11 screen: %dx%d', [GScreenWidth, GScreenHeight]);
           Exit;
         end;
@@ -1131,8 +1231,13 @@ begin
     28:
       begin
         PropertyChanged(E.Prop);
-        if (E.Any.Window = GRoot) and (E.Prop.Atom = Atom('_NET_SUPPORTED')) then
-          GWMAtomsLoaded := False;
+        if E.Any.Window = GRoot then
+        begin
+          if (E.Prop.Atom = GResources) or (E.Prop.Atom = GDesktopAtom) or (E.Prop.Atom = GWorkAreaAtom) then
+            GLayoutDirty := True
+          else if E.Prop.Atom = Atom('_NET_SUPPORTED') then
+            GWMAtomsLoaded := False;
+        end;
       end;
     29: // SelectionClear
       begin
@@ -1201,11 +1306,13 @@ begin
   if (E.Any.Kind in [2, 3]) and W.CreateInfo.Popup and Alive(ActivationWindow(W)) then
     W := ActivationWindow(W);
   WindowID := W.ID;
+  if E.Any.Kind in [2, 4, 5, 8] then
+    W.Input.Leave;
   if (E.Any.Kind = 4) and (E.Key.KeyCode = 1) then
   begin
     GLeftPressed := True;
     GPressWindow := W;
-    GPressPoint := PointF(E.Key.RootX, E.Key.RootY);
+    GPressPoint := PointF(E.Key.RootX / GScale, E.Key.RootY / GScale);
     GPressTime := E.Key.Time;
   end;
   if (E.Any.Kind = 5) and (E.Key.KeyCode = 1) then
@@ -1240,7 +1347,10 @@ begin
         end;
       end;
     18:
-      W.Visible := False;
+      begin
+        W.Visible := False;
+        W.Input.Cancel;
+      end;
     28:
       if E.Prop.Atom = Atom('_NET_WM_STATE') then
       begin
@@ -1313,7 +1423,13 @@ begin
         W.OriginDirty := False;
         WlLog(TWlLogLevel.Trace, 'X11 configure $%x: synthetic %d root %d,%d',
           [W.ID, E.Any.SendEvent, X, Y]);
-        R := RectF(X, Y, X + E.Configure.Width, Y + E.Configure.Height);
+        if (W.DeviceWidth <> E.Configure.Width) or (W.DeviceHeight <> E.Configure.Height) then
+          W.Dirty := True;
+        W.DeviceWidth := Max(1, E.Configure.Width);
+        W.DeviceHeight := Max(1, E.Configure.Height);
+        X := Logical(X);
+        Y := Logical(Y);
+        R := RectF(X, Y, X + Max(1, Logical(W.DeviceWidth)), Y + Max(1, Logical(W.DeviceHeight)));
         if R <> W.Bounds then
         begin
           W.Bounds := R;
@@ -1442,7 +1558,7 @@ begin
     4, 5, 6:
       if InputAllowed(W) and Assigned(Info.Motion) then
       begin
-        PointerPos := W.Bounds.TopLeft + PointF(E.Key.X, E.Key.Y);
+        PointerPos := W.Bounds.TopLeft + PointF(E.Key.X / GScale, E.Key.Y / GScale);
         if (E.Any.Kind = 4) and Alive(GPopup) and
           not GPopup.Bounds.Contains(PointerPos) then
         begin
@@ -1491,6 +1607,8 @@ begin
           else
             Kind := TFmuxMotionKind.Up;
         end;
+        if (E.Any.Kind = 6) and (E.Key.State and $1F00 = 0) then
+          W.Input.Hover(PointerPos - W.Bounds.TopLeft);
         Info.Motion(Info.Data, Kind, PointerPos.X, PointerPos.Y, State);
       end;
     8:
@@ -1515,8 +1633,23 @@ begin
   Dispatch(E, Sym);
 end;
 
+procedure DispatchTouch(const Contact: TXContact);
+var
+  W: TXWindow;
+begin
+  W := FindWindow(Contact.Window);
+  if (W = nil) or not W.Visible then
+    Exit;
+  if not InputAllowed(W) then
+    W.Input.Cancel
+  else
+    W.Input.Contact(TFmuxTouchKind(Contact.Phase), Contact.Seq,
+      PointF(Contact.Position.X / GScale, Contact.Position.Y / GScale));
+end;
+
 function ProcessEvents(Timeout: Integer): Boolean;
 var
+  Contact: TXContact;
   Fds: array[0..2] of TPollFd;
   E: TXEvent;
   Value: UInt64;
@@ -1564,12 +1697,24 @@ begin
   while (Budget > 0) and (XPending(GDisplay) > 0) do
   begin
     XNextEvent(GDisplay, @E);
+    // Fetch cookies before another XNextEvent (including a nested FMX loop) can expire them.
+    if GTouch.Read(GDisplay, E, Contact) then
+    begin
+      RefreshOrigins;
+      RefreshFocus;
+      DispatchTouch(Contact);
+      Dec(Budget);
+      Result := True;
+      Continue;
+    end;
     if E.Any.Kind in [2, 3, 4, 5, 6] then
     begin
       RefreshOrigins;
       RefreshFocus;
     end;
-    if (E.Any.Kind = 2) and GDnd.HandlePointer(E) then
+    if GRandR.Changed(E.Any.Kind) then
+      GLayoutDirty := True
+    else if (E.Any.Kind = 2) and GDnd.HandlePointer(E) then
     begin
       GLeftPressed := False;
       GPressWindow := nil;
@@ -1579,6 +1724,8 @@ begin
     Dec(Budget);
     Result := True;
   end;
+  if GLayoutDirty then
+    RefreshLayout;
   RefreshOrigins;
   RefreshFocus;
   if (GIme.IBusPending or (Fds[2].revents <> 0)) and GIme.PumpIBus then
@@ -1861,8 +2008,10 @@ begin
       Attr.Colormap := W.Colormap;
       Mask := Mask or (1 shl 13);
     end;
-    W.ID := XCreateWindowNative(GDisplay, GRoot, Round(W.Bounds.Left), Round(W.Bounds.Top),
-      Round(W.Bounds.Width), Round(W.Bounds.Height), 0, W.Depth, 1, W.Visual, Mask, @Attr);
+    W.DeviceWidth := Device(W.Bounds.Width);
+    W.DeviceHeight := Device(W.Bounds.Height);
+    W.ID := XCreateWindowNative(GDisplay, GRoot, Device(W.Bounds.Left), Device(W.Bounds.Top),
+      W.DeviceWidth, W.DeviceHeight, 0, W.Depth, 1, W.Visual, Mask, @Attr);
     if W.ID = 0 then
       raise Exception.Create('XCreateWindow failed');
     W.GC := XCreateGC(GDisplay, W.ID, 0, nil);
@@ -1892,6 +2041,8 @@ begin
     if GCursor <> 0 then
       XDefineCursor(GDisplay, W.ID, GCursor);
     GWindows.Add(W);
+    W.Input := AttachInput(W, Info);
+    GTouch.SelectWindow(GDisplay, W.ID);
     if not Info.Popup and Assigned(Info.Drag) then
       GDnd.Advertise(W.ID);
     XSetTitle(W, Info.Title);
@@ -1913,6 +2064,8 @@ begin
   W := Wnd;
   if not Alive(W) then
     Exit;
+  if W.Input <> nil then
+    W.Input.Detach;
   GWindows.Remove(W); // detach before releasing listener interfaces, which can call platform services
   GDnd.WindowGone(W.ID);
   GIme.Leave(W.ID);
@@ -1962,6 +2115,12 @@ begin
   WlLog(TWlLogLevel.Trace, 'X11 show: window $%x popup %s visible %s',
     [W.ID, BoolToStr(W.CreateInfo.Popup, True), BoolToStr(Show, True)]);
   W.Visible := Show;
+  if not Show then
+  begin
+    W.Input.Cancel;
+    if not SameWindow(W, WindowID) then
+      Exit;
+  end;
   if Show then
   begin
     Parent := GFocus;
@@ -2026,7 +2185,9 @@ begin
     [W.ID, R.Left, R.Top, R.Width, R.Height]);
   W.Bounds := R;
   W.Dirty := True;
-  XMoveResizeWindow(GDisplay, W.ID, Round(R.Left), Round(R.Top), Round(R.Width), Round(R.Height));
+  W.DeviceWidth := Device(R.Width);
+  W.DeviceHeight := Device(R.Height);
+  XMoveResizeWindow(GDisplay, W.ID, Device(R.Left), Device(R.Top), W.DeviceWidth, W.DeviceHeight);
   if Assigned(W.CreateInfo.BoundsChanged) then
     W.CreateInfo.BoundsChanged(W.CreateInfo.Data, R);
 end;
@@ -2078,12 +2239,13 @@ end;
 
 function XWindowScale(Wnd: Pointer): Single; cdecl;
 begin
-  Result := 1;
+  Result := GScale;
 end;
 
 function XScreenScale: Single; cdecl;
 begin
-  Result := 1;
+  Connect;
+  Result := GScale;
 end;
 
 procedure XActivateWindow(Wnd: Pointer); cdecl;
@@ -2140,7 +2302,7 @@ begin
       W.RestoreBounds := W.Bounds;
       W.ManualMaximized := True;
       W.State := State;
-      XSetWindowRect(W, ScreenWorkArea);
+      XSetWindowRect(W, ScreenWorkArea(MonitorForRect(GMonitors, W.Bounds.Round)));
     end
     else
       SendWM(W, '_NET_WM_STATE', Ord(Ord(State) = 2), Atom('_NET_WM_STATE_MAXIMIZED_VERT'),
@@ -2239,30 +2401,32 @@ end;
 function XScreenSize: TPointF; cdecl;
 begin
   Connect;
-  Result := PointF(GScreenWidth, GScreenHeight);
+  Result := PointF(GMonitors[0].Width, GMonitors[0].Height);
 end;
 
 function XDisplayInfo(Info: PFmuxDisplayInfo; Index: Integer): Integer; cdecl;
-var
-  Size: TPointF;
 begin
-  Size := XScreenSize;
-  Result := 1;
-  if (Info = nil) or (Index <> 0) then
+  Connect;
+  Result := Length(GMonitors);
+  if (Info = nil) or (Index < 0) or (Index >= Result) then
     Exit;
-  Info.Primary := True;
-  Info.BoundsRect := Rect(0, 0, Round(Size.X), Round(Size.Y));
-  Info.WorkareaRect := Info.BoundsRect;
+  Info.Primary := Index = 0;
+  Info.BoundsRect := GMonitors[Index];
+  Info.WorkareaRect := ScreenWorkArea(Index).Round;
 end;
 
 function XDisplayFromPoint(Point: TPoint): Integer; cdecl;
 begin
-  Result := 0;
+  Connect;
+  Result := MonitorForRect(GMonitors, Rect(Point.X, Point.Y, Point.X + 1, Point.Y + 1));
 end;
 
 function XDisplayFromWindow(Wnd: Pointer): Integer; cdecl;
 begin
-  Result := 0;
+  if Alive(Wnd) then
+    Result := MonitorForRect(GMonitors, TXWindow(Wnd).Bounds.Round)
+  else
+    Result := 0;
 end;
 
 function XMousePos: TPointF; cdecl;
@@ -2275,13 +2439,113 @@ begin
   RX := 0;
   RY := 0;
   XQueryPointer(GDisplay, GRoot, @Root, @Child, @RX, @RY, @X, @Y, @Mask);
-  Result := PointF(RX, RY);
+  Result := PointF(RX / GScale, RY / GScale);
 end;
 
 function XKeyState: Integer; cdecl;
 begin
   // FMX asks while handling a queued key event. Querying the server here would observe later key releases.
   Result := GInputState;
+end;
+
+function XFrame(Wnd: Pointer): Pointer;
+var
+  W: TXWindow;
+begin
+  Result := nil;
+  if not Alive(Wnd) then
+    Exit;
+  W := TXWindow(Wnd);
+  if not W.Painting and (Length(W.Pixels) > 0) then
+    Result := CopyFrame(W.PixelWidth, W.PixelHeight, @W.Pixels[0]);
+end;
+
+function XTakeScreenshot: Pointer; cdecl;
+begin
+  Connect;
+  Result := ScreenImage;
+end;
+
+function XGetDefaultCursor: Pointer; cdecl;
+begin
+  Connect;
+  if GDefaultCursor = 0 then
+    GDefaultCursor := XCreateFontCursor(GDisplay, 68);
+  Result := Pointer(GDefaultCursor);
+end;
+
+function XGetCursor: Pointer; cdecl;
+var
+  Root, Child: TXID;
+  RX, RY, X, Y: Integer;
+  Mask: Cardinal;
+  W: TXWindow;
+begin
+  Connect;
+  // Over our client return its configured cursor. Outside, XFIXES identifies the
+  // currently displayed image by serial. Both kinds of handles are borrowed.
+  if (GWindows <> nil) and
+    (XQueryPointer(GDisplay, GRoot, @Root, @Child, @RX, @RY, @X, @Y, @Mask) <> 0) then
+    for W in GWindows do
+      if (W.ID = Child) or (W.NativeAncestors <> nil) and
+        (TArray.IndexOf<TXID>(W.NativeAncestors, Child) >= 0) then
+      begin
+        if (GCursor = 0) or (GCursorShape = 68) then
+          Exit(XGetDefaultCursor);
+        if GCursorShape = High(Cardinal) then
+          Exit(nil);
+        Exit(Pointer(GCursor));
+      end;
+  Result := CursorSerial;
+end;
+
+function XGetCursorBitmap(var HotX, HotY: Integer): Pointer; cdecl;
+begin
+  Connect;
+  if (GCursorShape = High(Cardinal)) and (XGetCursor = nil) then
+  begin
+    HotX := 0;
+    HotY := 0;
+    Exit(nil);
+  end;
+  Result := CursorImage(HotX, HotY);
+end;
+
+function XGenMouseMove(X, Y: Single): Boolean; cdecl;
+begin
+  Connect;
+  Result := InRange(X, 0, 32767) and InRange(Y, 0, 32767) and
+    SendMotion(Round(X * GScale), Round(Y * GScale));
+end;
+
+function XGenMouseDown(Button: Integer): Boolean; cdecl;
+begin
+  Connect;
+  Result := SendButton(Button, True);
+end;
+
+function XGenMouseUp(Button: Integer): Boolean; cdecl;
+begin
+  Connect;
+  Result := SendButton(Button, False);
+end;
+
+function XGenMouseWheel(DX, DY: Single): Boolean; cdecl;
+begin
+  Connect;
+  Result := SendWheel(DX, DY);
+end;
+
+function XGenKeyDown(Key: Cardinal; Ch: Char; State: Integer): Boolean; cdecl;
+begin
+  Connect;
+  Result := SendKey(Key, Ch, State, True);
+end;
+
+function XGenKeyUp(Key: Cardinal; Ch: Char; State: Integer): Boolean; cdecl;
+begin
+  Connect;
+  Result := SendKey(Key, Ch, State, False);
 end;
 
 procedure XSetCursor(Cursor: Integer); cdecl;
@@ -2292,6 +2556,8 @@ var
 begin
   Connect;
   case Cursor of
+    crNone:
+      Shape := High(Cardinal);
     crCross:
       Shape := 34;
     crIBeam:
@@ -2319,7 +2585,10 @@ begin
   // causes cursor-image churn/flicker in XWayland/WSLg and floods X11 with needless resource requests.
   if (GCursor <> 0) and (GCursorShape = Shape) then
     Exit;
-  NewCursor := XCreateFontCursor(GDisplay, Shape);
+  if Cursor = crNone then
+    NewCursor := EmptyCursor
+  else
+    NewCursor := XCreateFontCursor(GDisplay, Shape);
   if NewCursor = 0 then
     Exit;
   for W in GWindows do
@@ -2584,7 +2853,7 @@ begin
   if E.Any.Kind <> 6 then
     Exit;
   WindowID := W.ID;
-  Delta := PointF(E.Key.RootX, E.Key.RootY) - GFrameDrag.StartPoint;
+  Delta := PointF(E.Key.RootX / GScale, E.Key.RootY / GScale) - GFrameDrag.StartPoint;
   WlLog(TWlLogLevel.Trace, 'X11 frame motion: root %d,%d start %.0f,%.0f delta %.0f,%.0f bounds %.0f,%.0f',
     [E.Key.RootX, E.Key.RootY, GFrameDrag.StartPoint.X, GFrameDrag.StartPoint.Y, Delta.X, Delta.Y,
       GFrameDrag.Bounds.Left, GFrameDrag.Bounds.Top]);
@@ -2599,7 +2868,7 @@ begin
   begin
     Drag := GFrameDrag;
     EndFrameDrag(False);
-    SendWM(W, '_NET_WM_MOVERESIZE', Round(Drag.StartPoint.X), Round(Drag.StartPoint.Y),
+    SendWM(W, '_NET_WM_MOVERESIZE', Device(Drag.StartPoint.X), Device(Drag.StartPoint.Y),
       ResizeDirection(Drag.Edges), 1, 1);
     XFlush(GDisplay);
     Exit;
@@ -2613,13 +2882,13 @@ begin
       Exit;
     Fraction := EnsureRange((Drag.StartPoint.X - Drag.Bounds.Left) / Max(1.0, Drag.Bounds.Width), 0.0, 1.0);
     R := W.Bounds;
-    R.Offset(E.Key.RootX - R.Left - R.Width * Fraction,
-      E.Key.RootY - R.Top - Min(40.0, Drag.StartPoint.Y - Drag.Bounds.Top));
+    R.Offset(E.Key.RootX / GScale - R.Left - R.Width * Fraction,
+      E.Key.RootY / GScale - R.Top - Min(40.0, Drag.StartPoint.Y - Drag.Bounds.Top));
     XSetWindowRect(W, R);
     if not SameWindow(W, WindowID) then
       Exit;
     Drag.Bounds := R;
-    Drag.StartPoint := PointF(E.Key.RootX, E.Key.RootY);
+    Drag.StartPoint := PointF(E.Key.RootX / GScale, E.Key.RootY / GScale);
     GFrameDrag := Drag;
     GrabPointer(W, False);
     Exit;
@@ -2750,7 +3019,7 @@ begin
   W := WindowOf(AHandle);
   Result := (W <> nil) and WMHas('_GTK_SHOW_WINDOW_MENU');
   if Result then
-    SendWM(W, '_GTK_SHOW_WINDOW_MENU', 0, Round(W.Bounds.Left + AClientPoint.X), Round(W.Bounds.Top + AClientPoint.Y));
+    SendWM(W, '_GTK_SHOW_WINDOW_MENU', 0, Device(W.Bounds.Left + AClientPoint.X), Device(W.Bounds.Top + AClientPoint.Y));
 end;
 
 procedure TXFrameService.Minimize(const AHandle: TWindowHandle);
@@ -2850,6 +3119,17 @@ begin
   FMUX.Api.FmuxGetDisplayFromPoint := XDisplayFromPoint;
   FMUX.Api.FmuxGetMousePos := XMousePos;
   FMUX.Api.FmuxSetCursor := XSetCursor;
+  ConfigureDesktop(XFrame, nil, nil);
+  FMUX.Api.FmuxTakeScreenshot := XTakeScreenshot;
+  FMUX.Api.FmuxGetDefaultCursor := XGetDefaultCursor;
+  FMUX.Api.FmuxGetCursor := XGetCursor;
+  FMUX.Api.FmuxGetCursorBitmap := XGetCursorBitmap;
+  FMUX.Api.FmuxGenMouseMove := XGenMouseMove;
+  FMUX.Api.FmuxGenMouseDown := XGenMouseDown;
+  FMUX.Api.FmuxGenMouseUp := XGenMouseUp;
+  FMUX.Api.FmuxGenMouseWheel := XGenMouseWheel;
+  FMUX.Api.FmuxGenKeyDown := XGenKeyDown;
+  FMUX.Api.FmuxGenKeyUp := XGenKeyUp;
   AssignClipboardApi(XClipboardFormats, XClipboardReadFormat, XClipboardWriteFormats);
   FMUX.Api.FmuxBeginDragDrop := XBeginDragDrop;
   FMUX.Api.FmuxImeEnterControl := XImeEnterControl;
@@ -2876,6 +3156,10 @@ begin
     xkb_context_unref(GContext);
   if GCursor <> 0 then
     XFreeCursor(GDisplay, GCursor);
+  if GDefaultCursor <> 0 then
+    XFreeCursor(GDisplay, GDefaultCursor);
+  GDefaultCursor := 0;
+  CloseDesktop;
   FreeAndNil(GDnd);
   FreeAndNil(GIme);
   XCloseDisplay(GDisplay);

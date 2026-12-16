@@ -1,7 +1,4 @@
-﻿{ FireLinux: the xdg-desktop-portal FileChooser over the Pascal D-Bus client.
-  Written by Hemul GM. Copyright (c) 2026 Fasday and contributors. MIT license, see LICENSE. }
-
-/// <summary>File dialogs through the FileChooser of xdg-desktop-portal (org.freedesktop.portal.FileChooser):
+﻿/// <summary>File dialogs through the FileChooser of xdg-desktop-portal (org.freedesktop.portal.FileChooser):
 /// OpenFile and SaveFile on a private session bus connection (FireLinux.DBus).</summary>
 /// <remarks>The request's handle path is computed from the connection's unique name and a handle_token before the
 /// call, and the Response signal is subscribed to before it (a fast portal may answer before the method returns).
@@ -37,6 +34,11 @@ function PortalFileChooserVersion: Cardinal;
 /// Raises EPortalUnavailable without a session bus, a portal, the setting, or an answer in time.</summary>
 
 function PortalReadSettingString(const Namespace, Key: string; TimeoutMs: Integer): string;
+
+function PortalScreenshot(const Parent: string; const Pump: TDBusPump): string;
+// Takes ownership of every argument. The caller frees the result.
+
+function DesktopPortalRequest(Bus: TDBusConnection; const Intf, Method: string; const Args: array of TDBusValue): TDBusValue;
 
 implementation
 
@@ -356,6 +358,91 @@ begin
     Result := (Reply.Body.Count = 1) and Reply.Body[0].Text.Contains(RequestInterface);
   finally
     Reply.Free;
+  end;
+end;
+
+// The last argument is the options dictionary. Owns Args, returns an owned
+// results dictionary, or nil on cancellation. Subscribe before sending the
+// method call as a portal can complete a request before the method returns.
+function DesktopPortalRequest(Bus: TDBusConnection; const Intf, Method: string; const Args: array of TDBusValue): TDBusValue;
+var
+  Arg: TDBusValue;
+  Id: TGUID;
+  Token, Handle, Returned, Sender: string;
+  Reply, Response: TDBusMessage;
+  Pending: Boolean;
+begin
+  Result := nil;
+  Pending := False;
+  try
+    CreateGUID(Id);
+    Token := 'fmx_' + GUIDToString(Id).Replace('{', '').Replace('}', '').Replace('-', '');
+    Handle := RequestPath(Bus.UniqueName, Token);
+    Args[High(Args)].AddOption('handle_token', TDBusValue.Str(Token));
+    Bus.Subscribe(RequestInterface, 'Response');
+    Bus.AddMatch(ResponseMatch(Handle));
+    Reply := Bus.Call(PortalDestination, PortalPath, Intf, Method, Args, CallTimeoutMs);
+    try
+      if Reply.Signature <> 'o' then
+        raise EDBusError.Create('Missing portal request path');
+      Sender := Reply.Sender;
+      Returned := Reply.Body[0].Text;
+    finally
+      Reply.Free;
+    end;
+    Pending := True;
+    if Handle <> Returned then
+    begin
+      Handle := Returned;
+      Bus.AddMatch(ResponseMatch(Handle));
+    end;
+    repeat
+      Response := Bus.WaitSignal(Handle, RequestInterface, 'Response', CheckIntervalMs);
+      if (Response = nil) and not RequestAlive(Bus, Handle) then
+      begin
+        Response := Bus.WaitSignal(Handle, RequestInterface, 'Response', 0);
+        if Response = nil then
+          Exit;
+      end;
+    until Response <> nil;
+    try
+      if (Response.Sender <> Sender) or (Response.Signature <> 'ua{sv}') then
+        raise EDBusError.Create('Unexpected portal response');
+      Pending := False;
+      if Response.Body[0].Number = ResponseSuccess then
+        Result := Response.Body[1].Clone;
+    finally
+      Response.Free;
+    end;
+  finally
+    for Arg in Args do
+      Arg.Free;
+    if Pending then
+      CloseRequest(Bus, Handle);
+  end;
+end;
+
+function PortalScreenshot(const Parent: string; const Pump: TDBusPump): string;
+var
+  Bus: TDBusConnection;
+  Results, Uri: TDBusValue;
+begin
+  Result := '';
+  Bus := TDBusConnection.Create(Pump);
+  try
+    Results := DesktopPortalRequest(Bus, 'org.freedesktop.portal.Screenshot', 'Screenshot',
+      [TDBusValue.Str(Parent), TDBusValue.Create('a{sv}')]);
+    if Results = nil then
+      Exit;
+    try
+      Uri := Results.Item('uri');
+      if (Uri <> nil) and (Uri.Signature = 's') then
+        Result := DecodeFileUri(Uri.Text);
+    finally
+      Results.Free;
+    end;
+  finally
+    Bus.Free;
   end;
 end;
 

@@ -10,7 +10,8 @@ uses
   System.SysUtils, System.Types, System.UITypes, System.Math, FMX.Dialogs,
   FMX.DialogHelper, FMUX.Api, FireLinux.Cairo, FireLinux.Log, FireLinux.OpenGL,
   FireLinux.RasterFrame, FireLinux.Dialogs, FireLinux.DialogTypes,
-  FireLinux.FontManager, FireLinux.Ime;
+  FireLinux.FontManager, FireLinux.Ime, FireLinux.Shell, FireLinux.Input,
+  FireLinux.Printing;
 
 var
   GVersionInfo: TFmuxVersionInfo;
@@ -313,32 +314,13 @@ end;
 
 {$ENDREGION}
 
-procedure AddTooltip(Wnd: Pointer; Text: PChar); cdecl;
-begin
-end;
-
-procedure RemoveTooltip(Wnd: Pointer); cdecl;
-begin
-end;
-
-procedure AddGestureRecognizer(Wnd: Pointer; ARec: Integer); cdecl;
-begin
-end;
-
-procedure RemoveGestureRecognizer(Wnd: Pointer; ARec: Integer); cdecl;
-begin
-end;
-
 procedure AssignSharedFmuxApi;
 begin
   FMUX.Api.FmuxSetLog := SetLog; // partial: FireLinux logs to stderr itself (FIRELINUX_LOG)
   FMUX.Api.FmuxGetVersionInfo := GetVersionInfo;
   FMUX.Api.FmuxSetVersionInfo := SetVersionInfo;
   FMUX.Api.IsBroadway := IsBroadway;
-  FMUX.Api.FmuxAddTooltip := AddTooltip; // partial: no-op (no native tooltips)
-  FMUX.Api.FmuxRemoveTooltip := RemoveTooltip; // partial: no-op
-  FMUX.Api.FmuxAddGestureRecognizer := AddGestureRecognizer; // partial: no-op (no touch gestures yet)
-  FMUX.Api.FmuxRemoveGestureRecognizer := RemoveGestureRecognizer; // partial: no-op
+  AssignInputApi;
   FMUX.Api.FmuxBitmapCreate := BitmapCreate;
   FMUX.Api.FmuxBitmapDestroy := BitmapDestroy;
   FMUX.Api.FmuxGetBitmapInfo := GetBitmapInfo;
@@ -349,8 +331,11 @@ begin
   FMUX.Api.FmuxCreateSharedContext := CreateSharedOpenGLContext;
   FMUX.Api.FmuxCreateThreadContext := CreateThreadOpenGLContext;
   FMUX.Api.FmuxMakeCurrentContext := MakeOpenGLContextCurrent;
+  FMUX.Api.FmuxFlushBuffer := FlushOpenGLBuffer;
   AssignCairoApi;
   AssignFontApi;
+  AssignShellApi;
+  AssignPrintingApi;
 end;
 
 end.

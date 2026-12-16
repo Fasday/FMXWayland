@@ -50,6 +50,8 @@ type
   /// <summary>Kinds of pointer events delivered to windows.</summary>
   TWlPointerEvent = (Move, Down, Up, Wheel, Leave);
 
+  TWlTouchEvent = (Down, Motion, Up, Cancel);
+
   /// <summary>Kinds of key events delivered to windows.</summary>
   TWlKeyEvent = (Down, Up);
 
@@ -137,6 +139,7 @@ type
     FFrameCallback: Pwl_callback;
     FFrameRequestedAt: Int64;
     FBuffers: TObjectList<TWlBuffer>;
+    FLastFrame: TWlBuffer;
     FParent: TWlWindow;
     FOrigin: TPointF;
     FWidth: Integer;
@@ -169,6 +172,7 @@ type
     FPendingHeight: Integer;
     FPendingMaximized: Boolean;
     FPendingFullScreen: Boolean;
+    FFullscreenHints: Boolean;
     FPendingActivated: Boolean;
     FLastBufferScale: Integer;
     FOpaqueWidth: Integer;
@@ -258,6 +262,7 @@ type
     /// commits next, even a frame of the size before, applies with the state of the configure acknowledged.</summary>
     procedure ApplySurfaceState;
   protected
+    property FullDamage: Boolean read FFullDamage write FFullDamage;
     function ButtonVisible(const Part: TWlDecoPart): Boolean;
     function DecoPartAt(const AX, AY: Single): TWlDecoPart;
     procedure DoDecorationChanged(const OldInsets: TRect); virtual;
@@ -275,6 +280,7 @@ type
     procedure DoCloseRequest; virtual;
     /// <summary>The compositor dismissed a popup.</summary>
     procedure DoPopupDone; virtual;
+    procedure DoTouch(Event: TWlTouchEvent; Id: Integer; const Client: TPointF); virtual;
     /// <summary>Pointer event at (AX, AY) in logical window coordinates; AState = WL_STATE_* bits; AWheelDelta in
     /// 1/120 of a notch, positive = away from the user (scroll up), for Wheel.</summary>
     procedure DoPointer(const AEvent: TWlPointerEvent; const AX, AY: Single; const AState, AWheelDelta: Integer); virtual;
@@ -399,6 +405,7 @@ type
     /// size, so that a buffer of any size the presenter commits (a frame of the size before a resize, of the scale
     /// before a scale change) is valid and fills the window; the window counts as mapped once the first paint after
     /// it was shown has returned (the presenter has committed that frame by then).</summary>
+    property LastFrame: TWlBuffer read FLastFrame;
     property ExternalPresentation: Boolean read FExternalPresentation write SetExternalPresentation;
   end;
 
@@ -487,6 +494,8 @@ type
     FNextFdWatchId: NativeInt;
     FAppId: string;
     // pointer
+    FTouch: Pwl_touch;
+    FContacts: TDictionary<Integer, TWlWindow>;
     FPointer: Pwl_pointer;
     FCursorShapeDevice: Pwp_cursor_shape_device_v1;
     FPointerWindow: TWlWindow;
@@ -571,6 +580,7 @@ type
     function PaintWindows: Boolean;
     procedure DrainWake;
     function WindowFromSurface(const ASurface: Pwl_surface): TWlWindow;
+    procedure ForgetContacts(W: TWlWindow);
     procedure RemoveWindow(const AWindow: TWlWindow);
     procedure ApplyCursor;
     function LoadCursorTheme: Boolean;
@@ -621,6 +631,8 @@ type
     function RemoveFdWatch(const AId: NativeInt): Boolean;
     /// <summary>Sets the pointer cursor (a System.UITypes TCursor value: crDefault, crIBeam, ...).</summary>
     procedure SetCursor(const ACursor: Integer);
+    function CurrentCursor: Integer;
+    function ThemeCursor(Cursor: Integer): Pwl_cursor;
     /// <summary>The primary output (at 0,0 or the first one), or nil.</summary>
     function PrimaryOutput: TWlOutput;
     /// <summary>Outputs with the primary one first.</summary>
@@ -672,6 +684,8 @@ function WlConnect: TWlDisplay;
 /// <summary>Disconnects and frees the connection.</summary>
 
 procedure WlDisconnect;
+
+function CursorNames(const ACursor: Integer): TArray<string>;
 
 implementation
 
@@ -1113,6 +1127,86 @@ const
   CDoubleClickDistance = 4;
   // A move asked for at a press starts when the pointer has gone this far (logical pixels) with the button held.
   CDragThreshold = 4;
+
+procedure TouchDown(Data: Pointer; Touch: Pwl_touch; Serial, Time: UInt32; Surface: Pwl_surface; Id: Int32; X, Y: Twl_fixed); cdecl;
+var
+  D: TWlDisplay;
+  W, Prev: TWlWindow;
+  PrevSerial: UInt32;
+begin
+  D := TWlDisplay(Data);
+  W := D.WindowFromSurface(Surface);
+  if (W = nil) or not W.FVisible or (Surface <> W.FSurface) or D.FContacts.ContainsKey(Id) then
+    Exit;
+  D.FContacts.Add(Id, W);
+  D.FLastInputWindow := W;
+  D.FLastInputSerial := Serial;
+  if D.FOwnLocal then
+    D.ClipboardWriteFormats(D.FOwnClipboard);
+  Prev := D.FPopupInputWindow;
+  PrevSerial := D.FPopupInputSerial;
+  D.FPopupInputWindow := W;
+  D.FPopupInputSerial := Serial;
+  try
+    W.DoTouch(TWlTouchEvent.Down, Id, PointF(wl_fixed_to_double(X), wl_fixed_to_double(Y)));
+  finally
+    D.FPopupInputWindow := Prev;
+    D.FPopupInputSerial := PrevSerial;
+  end;
+end;
+
+procedure TouchMotion(Data: Pointer; Touch: Pwl_touch; Time: UInt32; Id: Int32; X, Y: Twl_fixed); cdecl;
+var
+  W: TWlWindow;
+begin
+  if TWlDisplay(Data).FContacts.TryGetValue(Id, W) then
+    W.DoTouch(TWlTouchEvent.Motion, Id, PointF(wl_fixed_to_double(X), wl_fixed_to_double(Y)));
+end;
+
+procedure TouchUp(Data: Pointer; Touch: Pwl_touch; Serial, Time: UInt32; Id: Int32); cdecl;
+var
+  D: TWlDisplay;
+  W: TWlWindow;
+begin
+  D := TWlDisplay(Data);
+  if not D.FContacts.TryGetValue(Id, W) then
+    Exit;
+  D.FContacts.Remove(Id);
+  D.FLastInputSerial := Serial;
+  // wl_touch.up carries no coordinates. The adapter retains the last position.
+  W.DoTouch(TWlTouchEvent.Up, Id, TPointF.Zero);
+end;
+
+procedure TouchCancel(Data: Pointer; Touch: Pwl_touch); cdecl;
+var
+  D: TWlDisplay;
+  W: TWlWindow;
+begin
+  D := TWlDisplay(Data);
+  for W in D.FWindows.ToArray do
+    if D.FContacts.ContainsValue(W) then
+    begin
+      D.ForgetContacts(W);
+      W.DoTouch(TWlTouchEvent.Cancel, 0, TPointF.Zero);
+    end;
+end;
+
+// FMUX consumes individual contacts and has no frame, ellipse or orientation fields.
+procedure TouchFrame(Data: Pointer; Touch: Pwl_touch); cdecl;
+begin
+end;
+
+procedure TouchShape(Data: Pointer; Touch: Pwl_touch; Id: Int32; Major, Minor: Twl_fixed); cdecl;
+begin
+end;
+
+procedure TouchOrientation(Data: Pointer; Touch: Pwl_touch; Id: Int32; Orientation: Twl_fixed); cdecl;
+begin
+end;
+
+const
+  CTouchListener: Twl_touch_listener = (down: TouchDown; up: TouchUp; motion: TouchMotion;
+      frame: TouchFrame; cancel: TouchCancel; shape: TouchShape; Orientation: TouchOrientation);
 
 procedure PointerEnter(AData: Pointer; AWlPointer: Pwl_pointer; ASerial: UInt32; ASurface: Pwl_surface; ASurfaceX, ASurfaceY: Twl_fixed); cdecl;
 var
@@ -1843,6 +1937,10 @@ begin
 end;
 
 procedure TWlWindow.DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF);
+begin
+end;
+
+procedure TWlWindow.DoTouch(Event: TWlTouchEvent; Id: Integer; const Client: TPointF);
 begin
 end;
 
@@ -2880,6 +2978,7 @@ begin
     else
       xdg_toplevel_set_app_id(FToplevel, PAnsiChar(UTF8String(FDisplay.FAppId)));
     SetTransientParent;
+    FFullscreenHints := FFullScreen and FCanFullscreen;
     ApplySizeHints;
     ApplyIcon;
     FGeometryW := -1;
@@ -2966,6 +3065,7 @@ begin
     xdg_surface_destroy(FXdgSurface);
     FXdgSurface := nil;
   end;
+  FLastFrame := nil;
   wl_surface_attach(FSurface, nil, 0, 0);
   wl_surface_commit(FSurface);
   // A toplevel's role objects go too (as GTK does), and Show makes new ones: xdg-shell has the unmapped toplevel do
@@ -2974,6 +3074,8 @@ begin
   if FToplevel <> nil then
     DestroyRole;
   FDisplay.Flush;
+  FDisplay.ForgetContacts(Self);
+  DoTouch(TWlTouchEvent.Cancel, 0, TPointF.Zero);
 end;
 
 procedure TWlWindow.HandleXdgConfigure(const ASerial: UInt32);
@@ -3041,7 +3143,13 @@ begin
       FDecoDirty := True;
     DecoSwitched := FDecoSwitched;
     FDecoSwitched := False;
-    FFullScreen := FPendingFullScreen;
+    if FFullScreen <> FPendingFullScreen then
+    begin
+      FFullScreen := FPendingFullScreen;
+      FFullscreenHints := FFullScreen;
+      ApplySizeHints;
+      SizeChanged := True;
+    end;
     if FState = TWlWindowState.Minimized then
     begin
       // Wayland does not tell when a minimized window comes back: being activated again means it has.
@@ -3138,7 +3246,11 @@ begin
       Exit(FBuffers[I]);
   for I := FBuffers.Count - 1 downto 0 do
     if not FBuffers[I].Busy and ((FBuffers[I].Width <> AWidth) or (FBuffers[I].Height <> AHeight)) then
+    begin
+      if FBuffers[I] = FLastFrame then
+        FLastFrame := nil;
       FBuffers.Delete(I);
+    end;
   if FBuffers.Count >= 3 then
     Exit(nil);
   if FTransparent then
@@ -3197,6 +3309,8 @@ begin
   if Buf = nil then
     Exit; // all buffers are with the compositor: paint when one comes back
   FDirty := TRectF.Empty;
+  if FLastFrame = Buf then
+    FLastFrame := nil;
   Frame.Bits := Buf.Data;
   Frame.Stride := Buf.Stride;
   DoPaint(@Frame, Dirty);
@@ -3205,6 +3319,7 @@ begin
   ApplySurfaceState;
   if not Frame.Drawn then
     Exit;
+  FLastFrame := Buf;
   wl_surface_attach(FSurface, Buf.Buffer, 0, 0);
   if FFullDamage then
     R := Rect(0, 0, BW, BH)
@@ -3403,9 +3518,24 @@ begin
     Exit;
   end;
   if AValue then
-    xdg_toplevel_set_fullscreen(FToplevel, nil)
+  begin
+    // Mutter applies the committed fixed-size limits even to a borderless
+    // fullscreen request. Release them before asking for the output size.
+    FFullscreenHints := True;
+    ApplySizeHints;
+    if not FExternalPresentation then
+      wl_surface_commit(FSurface);
+    xdg_toplevel_set_fullscreen(FToplevel, nil);
+  end
   else
+  begin
+    if not FFullScreen then
+    begin
+      FFullscreenHints := False;
+      ApplySizeHints;
+    end;
     xdg_toplevel_unset_fullscreen(FToplevel);
+  end;
   FDisplay.Flush;
 end;
 
@@ -3435,12 +3565,21 @@ var
 begin
   if FToplevel = nil then
     Exit;
+  if FFullscreenHints then
+  begin
+    xdg_toplevel_set_min_size(FToplevel, 0, 0);
+    xdg_toplevel_set_max_size(FToplevel, 0, 0);
+    Exit;
+  end;
   Ins := InsetsFor(TWlWindowState.Normal, False);
   MinW := FMinWidth;
   MinH := FMinHeight;
   MaxW := FMaxWidth;
   MaxH := FMaxHeight;
-  if not FResizable then
+  // Borderless forms (including games) can resize programmatically and
+  // switch to fullscreen. Honour their explicit constraints instead of
+  // pinning a previous window size in Mutter.
+  if not FResizable and not FBorderless then
   begin
     MinW := FWidth;
     MinH := FHeight;
@@ -3530,6 +3669,7 @@ begin
   FGlobals := TStringList.Create;
   FOutputs := TObjectList<TWlOutput>.Create(True);
   FWindows := TList<TWlWindow>.Create;
+  FContacts := TDictionary<Integer, TWlWindow>.Create;
   FTimers := TObjectDictionary<NativeInt, TWlTimer>.Create([doOwnsValues]);
   FFdWatches := TObjectDictionary<NativeInt, TWlFdWatch>.Create([doOwnsValues]);
   FOffers := TObjectDictionary<Pwl_data_offer, TWlDataOffer>.Create([doOwnsValues]);
@@ -3589,6 +3729,8 @@ begin
     end;
     if FCursorShapeDevice <> nil then
       wp_cursor_shape_device_v1_destroy(FCursorShapeDevice);
+    if FTouch <> nil then
+      wl_touch_destroy(FTouch);
     if FPointer <> nil then
       wl_pointer_destroy(FPointer);
     if FKeyboard <> nil then
@@ -3608,6 +3750,7 @@ begin
   CloseFd(FWakeFd);
   FOffers.Free;
   FFdWatches.Free;
+  FContacts.Free;
   FTimers.Free;
   FWindows.Free;
   FOutputs.Free;
@@ -3847,6 +3990,20 @@ var
 begin
   HasPointer := ACapabilities and WL_SEAT_CAPABILITY_POINTER <> 0;
   HasKeyboard := ACapabilities and WL_SEAT_CAPABILITY_KEYBOARD <> 0;
+  if (ACapabilities and WL_SEAT_CAPABILITY_TOUCH <> 0) and (FTouch = nil) then
+  begin
+    FTouch := wl_seat_get_touch(FSeat);
+    wl_touch_add_listener(FTouch, @CTouchListener, Self);
+  end
+  else if (ACapabilities and WL_SEAT_CAPABILITY_TOUCH = 0) and (FTouch <> nil) then
+  begin
+    if FSeatVersion >= WL_TOUCH_RELEASE_SINCE_VERSION then
+      wl_touch_release(FTouch)
+    else
+      wl_touch_destroy(FTouch);
+    FTouch := nil;
+    TouchCancel(Self, nil);
+  end;
   if HasPointer and (FPointer = nil) then
   begin
     FPointer := wl_seat_get_pointer(FSeat);
@@ -3864,6 +4021,8 @@ begin
     else
       wl_pointer_destroy(FPointer);
     FPointer := nil;
+    if (FPointerWindow <> nil) and not FPointerOnDeco then
+      FPointerWindow.DoPointer(TWlPointerEvent.Leave, FPointerPos.X, FPointerPos.Y, FModState, 0);
     FPointerWindow := nil;
     FDragPressWindow := nil;
     FDragPressSerial := 0;
@@ -4181,8 +4340,18 @@ begin
     Result := TWlWindow(P);
 end;
 
+procedure TWlDisplay.ForgetContacts(W: TWlWindow);
+var
+  Id: Integer;
+begin
+  for Id in FContacts.Keys.ToArray do
+    if FContacts[Id] = W then
+      FContacts.Remove(Id);
+end;
+
 procedure TWlDisplay.RemoveWindow(const AWindow: TWlWindow);
 begin
+  ForgetContacts(AWindow);
   EndTextInput(AWindow, False);
   if FDragWindow = AWindow then
     ClearDragOffer(False);
@@ -4396,7 +4565,7 @@ begin
   Scale := 1;
   for O in FOutputs do
     Scale := Max(Scale, O.FScale);
-  Size := StrToIntDef(GetEnvironmentVariable('XCURSOR_SIZE'), 24);
+  Size := EnsureRange(StrToIntDef(GetEnvironmentVariable('XCURSOR_SIZE'), 24), 1, 512);
   Theme := GetEnvironmentVariable('XCURSOR_THEME');
   if Theme = '' then
     FCursorTheme := wl_cursor_theme_load(nil, Size * Scale, FShm)
@@ -4409,20 +4578,43 @@ begin
   Result := True;
 end;
 
+function TWlDisplay.CurrentCursor: Integer;
+begin
+  if (FPointerWindow <> nil) and FPointerOnDeco then
+    Result := FDecoCursor
+  else
+    Result := FCursor;
+end;
+
+function TWlDisplay.ThemeCursor(Cursor: Integer): Pwl_cursor;
+var
+  N: string;
+begin
+  Result := nil;
+  if (Cursor = crNone) or not LoadCursorTheme then
+    Exit;
+  for N in CursorNames(Cursor) do
+  begin
+    Result := wl_cursor_theme_get_cursor(FCursorTheme, PAnsiChar(UTF8String(N)));
+    if Result <> nil then
+      Break;
+  end;
+  if (Result = nil) and (Cursor <> crDefault) then
+    Result := wl_cursor_theme_get_cursor(FCursorTheme, 'left_ptr');
+  if (Result <> nil) and (Result.image_count = 0) then
+    Result := nil;
+end;
+
 procedure TWlDisplay.ApplyCursor;
 var
   C: Pwl_cursor;
   Img: Pwl_cursor_image;
-  N: string;
   Cursor: Integer;
 begin
   if (FPointer = nil) or (FPointerWindow = nil) then
     Exit;
   // Over client-side decorations the decoration's cursor (resize arrows), over the client FMX's.
-  if FPointerOnDeco then
-    Cursor := FDecoCursor
-  else
-    Cursor := FCursor;
+  Cursor := CurrentCursor;
   if Cursor = crNone then
   begin
     wl_pointer_set_cursor(FPointer, FPointerSerial, nil, 0, 0);
@@ -4433,18 +4625,8 @@ begin
     wp_cursor_shape_device_v1_set_shape(FCursorShapeDevice, FPointerSerial, CursorShape(Cursor));
     Exit;
   end;
-  if not LoadCursorTheme then
-    Exit;
-  C := nil;
-  for N in CursorNames(Cursor) do
-  begin
-    C := wl_cursor_theme_get_cursor(FCursorTheme, PAnsiChar(UTF8String(N)));
-    if C <> nil then
-      Break;
-  end;
-  if (C = nil) and (Cursor <> crDefault) then
-    C := wl_cursor_theme_get_cursor(FCursorTheme, 'left_ptr');
-  if (C = nil) or (C.image_count = 0) then
+  C := ThemeCursor(Cursor);
+  if C = nil then
     Exit;
   Img := C.images[0];
   wl_surface_attach(FCursorSurface, wl_cursor_image_get_buffer(Img), 0, 0);

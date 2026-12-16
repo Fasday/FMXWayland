@@ -255,6 +255,8 @@ var
   XGetSelectionOwner: function(D: Pointer; Selection: TXID): TXID; cdecl;
   XConvertSelection: function(D: Pointer; Selection, Target, Prop, Requestor, Time: TXID): Integer; cdecl;
 
+function XlibSymbol(const Name: UTF8String): Pointer;
+
 procedure LoadXlib;
 
 function ReadXProperty(D: Pointer; W, Prop: TXID; out Typ: TXID; out Format: Integer; MaxWords: NativeInt = 4 * 1024 * 1024): TBytes;
@@ -278,11 +280,16 @@ var
   GLib: NativeUInt;
   GLoaded: Boolean;
 
+function XlibSymbol(const Name: UTF8String): Pointer;
+begin
+  Result := dlsym(GLib, PAnsiChar(Name));
+end;
+
 procedure LoadXlib;
 
   function Sym(const Name: UTF8String): Pointer;
   begin
-    Result := dlsym(GLib, PAnsiChar(Name));
+    Result := XlibSymbol(Name);
     if Result = nil then
       raise Exception.Create('libX11.so.6 lacks ' + string(Name));
   end;

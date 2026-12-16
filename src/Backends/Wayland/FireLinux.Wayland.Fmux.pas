@@ -42,13 +42,16 @@ uses
   FireLinux.Dialogs, FireLinux.OpenGL, FireLinux.Wayland.TextInput,
   FireLinux.DragFormats, FireLinux.Wayland.Protocol.TextInputUnstableV3,
   FMX.Text, FMX.Edit, FMX.Memo, FMX.Presentation.Style, FireLinux.Ime,
-  FireLinux.Wayland.DragDrop, System.Rtti, FireLinux.Menus, FireLinux.Clipboard;
+  FireLinux.Wayland.DragDrop, System.Rtti, FireLinux.Menus, FireLinux.Clipboard,
+  FireLinux.Input, FireLinux.Desktop, FireLinux.Portal,
+  FireLinux.Wayland.CursorImage, FireLinux.Wayland.RemoteInput;
 
 type
   /// <summary>An FMX window.</summary>
   TFmuxWindow = class(TWlWindow)
   private
     FCreate: TFmuxCreateStruct;
+    FInput: IWindowInput;
     FLastDump: Int64;
     FDumpIndex: Integer;
     FTitleKey: string;
@@ -86,6 +89,7 @@ type
     procedure DoActivate(const AActive: Boolean); override;
     procedure DoCloseRequest; override;
     procedure DoPopupDone; override;
+    procedure DoTouch(Event: TWlTouchEvent; Id: Integer; const Client: TPointF); override;
     procedure DoPointer(const AEvent: TWlPointerEvent; const AX, AY: Single; const AState, AWheelDelta: Integer); override;
     procedure DoKey(const AEvent: TWlKeyEvent; const AKey: Word; const AChar: Char; const AState: Integer); override;
     procedure DoScaleChanged; override;
@@ -159,6 +163,10 @@ var
   GDragService: IFMXDragDropService;
   GDragServiceRegistered: Boolean;
   GDragImage: TWlDragImage;
+  GGeneratedWindow: TFmuxWindow;
+  GGeneratedPoint: TPointF;
+  GGeneratedButtons, GGeneratedMods, GDispatching: Integer;
+  GDesktopBusy: Boolean;
 
 {$REGION 'Helpers'}
 
@@ -395,7 +403,9 @@ var
 begin
   if not Assigned(FCreate.PaintCallback) then
     Exit;
-  if DefaultCanvasIsCairo then
+  if PaintOpenGLForm(Self, FCreate, AFrame, ADirty) then
+    FullDamage := True
+  else if DefaultCanvasIsCairo then
     PaintCairo(AFrame, ADirty)
   else
   begin
@@ -403,6 +413,7 @@ begin
     R := ADirty;
     FCreate.PaintCallback(FCreate.Data, AFrame, PRectFArray(@R), 1);
   end;
+  FInput.DrawHint(AFrame);
   if (GDumpDir <> '') and AFrame.Drawn then
     DumpFrame(AFrame);
 end;
@@ -582,6 +593,8 @@ begin
       GModalStack.Last.Activate;
     Exit;
   end;
+  if not AActive then
+    FInput.Leave;
   if Assigned(FCreate.Activate) then
     FCreate.Activate(FCreate.Data, AActive);
 end;
@@ -598,11 +611,26 @@ begin
     FCreate.Close(FCreate.Data);
 end;
 
+procedure TFmuxWindow.DoTouch(Event: TWlTouchEvent; Id: Integer; const Client: TPointF);
+begin
+  if (Event = TWlTouchEvent.Cancel) or not InputAllowed(Self) then
+    FInput.Cancel
+  else
+    FInput.Contact(TFmuxTouchKind(Ord(Event)), Id, Client, Event = TWlTouchEvent.Up);
+end;
+
 procedure TFmuxWindow.DoPointer(const AEvent: TWlPointerEvent; const AX, AY: Single; const AState, AWheelDelta: Integer);
 var
   P: TPointF;
   F: TCommonCustomForm;
 begin
+  if (GDispatching = 0) and (GGeneratedButtons = 0) then
+    GGeneratedWindow := nil;
+  if (AEvent = TWlPointerEvent.Move) and InputAllowed(Self) and
+    (AState and (FMUX_STATE_LEFT or FMUX_STATE_RIGHT or FMUX_STATE_MIDDLE) = 0) then
+    FInput.Hover(PointF(AX, AY))
+  else
+    FInput.Leave;
   if not InputAllowed(Self) or not Assigned(FCreate.Motion) then
     Exit;
   // FMX takes screen coordinates (virtual: origin + position in the window).
@@ -632,6 +660,7 @@ end;
 
 procedure TFmuxWindow.DoKey(const AEvent: TWlKeyEvent; const AKey: Word; const AChar: Char; const AState: Integer);
 begin
+  FInput.Leave;
   if not InputAllowed(Self) or not Assigned(FCreate.Key) then
     Exit;
   if (AEvent = TWlKeyEvent.Down) and HandleWaylandMenuKey(Form, AKey, AChar, FmuxStateToShiftState(AState)) then
@@ -1131,7 +1160,7 @@ end;
 
 function WlGetKeyState: Integer; cdecl;
 begin
-  Result := Disp.ModState;
+  Result := Disp.ModState or GGeneratedMods;
 end;
 
 function WlIsWayland: Boolean; cdecl;
@@ -1156,6 +1185,7 @@ begin
   W := TFmuxWindow.Create(Disp, Kind, CreateStruct.Transparent or CreateStruct.Popup);
   W.FCreate := CreateStruct;
   W.FCreate.Title := nil;
+  W.FInput := AttachInput(W, W.FCreate);
   W.ConfigureFrame(CreateStruct.BorderStyle = TFmuxBorderStyle.None,
     CreateStruct.BorderStyle in [TFmuxBorderStyle.Sizeable, TFmuxBorderStyle.SizeToolWin],
     CreateStruct.BorderStyle in [TFmuxBorderStyle.ToolWindow, TFmuxBorderStyle.SizeToolWin],
@@ -1179,6 +1209,14 @@ begin
   W := Win(Wnd);
   if W = nil then
     Exit;
+  if GGeneratedWindow = W then
+  begin
+    GGeneratedWindow := nil;
+    GGeneratedButtons := 0;
+  end;
+  if W = Disp.KeyboardWindow then
+    GGeneratedMods := 0;
+  W.FInput.Detach;
   if GMainWindow = W then
     GMainWindow := nil;
   if GModalStack <> nil then
@@ -1583,7 +1621,10 @@ end;
 
 function WlGetMousePos: TPointF; cdecl;
 begin
-  Result := Disp.PointerScreenPos;
+  if GGeneratedWindow <> nil then
+    Result := GGeneratedPoint
+  else
+    Result := Disp.PointerScreenPos;
 end;
 
 procedure WlSetCursor(Cursor: Integer); cdecl;
@@ -1735,6 +1776,267 @@ begin
 end;
 
 {$ENDREGION}
+
+{$REGION 'Screen capture and generated input'}
+
+function WlFrame(Wnd: Pointer): Pointer;
+var
+  Buf: TWlBuffer;
+  W: TFmuxWindow;
+begin
+  Result := nil;
+  W := Win(Wnd);
+  if (W = nil) or not Disp.Windows.Contains(W) or W.ExternalPresentation then
+    Exit;
+  Buf := W.LastFrame;
+  if Buf <> nil then
+    Result := CopyFrame(Buf.Width, Buf.Height, Buf.Data);
+end;
+
+function WlTakeScreenshot: Pointer; cdecl;
+var
+  Parent, Path: string;
+  F: TFileStream;
+  Bytes, Pixels: TBytes;
+  W, H: Integer;
+begin
+  Result := nil;
+  if GDesktopBusy or (GetEnvironmentVariable('FIRELINUX_PORTAL') = '0') then
+    Exit;
+  GDesktopBusy := True;
+  try
+    try
+      Parent := DialogBeginModal;
+      try
+        Path := PortalScreenshot(Parent, DialogPump);
+      finally
+        DialogEndModal;
+      end;
+      if Path = '' then
+        Exit;
+      // The portal owns the file. Only copy its decoded pixels.
+      F := TFileStream.Create(Path, fmOpenRead or fmShareDenyNone);
+      try
+        if (F.Size <= 0) or (F.Size > 256 * 1024 * 1024) then
+          Exit;
+        SetLength(Bytes, F.Size);
+        F.ReadBuffer(Bytes[0], Length(Bytes));
+      finally
+        F.Free;
+      end;
+      if DecodeBitmapBytes(Bytes, 67108864, W, H, Pixels) and (Length(Pixels) > 0) then
+        Result := CopyFrame(W, H, @Pixels[0]);
+    except
+      on E: Exception do
+        WlLog(TWlLogLevel.Warning, 'Screenshot: %s', [E.Message]);
+    end;
+  finally
+    GDesktopBusy := False;
+  end;
+end;
+
+function WlGetDefaultCursor: Pointer; cdecl;
+begin
+  Result := Disp.ThemeCursor(crDefault);
+end;
+
+function WlGetCursor: Pointer; cdecl;
+begin
+  Result := Disp.ThemeCursor(Disp.CurrentCursor);
+end;
+
+function WlGetCursorBitmap(var HotX, HotY: Integer): Pointer; cdecl;
+begin
+  Result := WindowCursorImage(Disp, HotX, HotY);
+end;
+
+function WlBeginRemote: Boolean;
+var
+  Parent: string;
+begin
+  Result := False;
+  if GDesktopBusy or RemoteSelected or (GGeneratedButtons <> 0) or (GGeneratedMods <> 0) or
+    (GetEnvironmentVariable('FIRELINUX_PORTAL') = '0') then
+    Exit;
+  GDesktopBusy := True;
+  try
+    try
+      Parent := DialogBeginModal;
+      try
+        Result := OpenRemote(Parent, DialogPump);
+      finally
+        DialogEndModal;
+      end;
+    except
+      on E: Exception do
+        WlLog(TWlLogLevel.Warning, 'RemoteDesktop: %s', [E.Message]);
+    end;
+  finally
+    GDesktopBusy := False;
+  end;
+end;
+
+procedure WlEndRemote;
+begin
+  if not GDesktopBusy then
+    CloseRemote;
+end;
+
+function LocalWindow(const P: TPointF; Keyboard: Boolean): TFmuxWindow;
+var
+  I: Integer;
+  W: TWlWindow;
+
+  function Usable(A: TWlWindow): Boolean;
+  begin
+    Result := (A <> nil) and Disp.Windows.Contains(A) and (A is TFmuxWindow) and A.Visible and InputAllowed(A);
+  end;
+
+begin
+  Result := nil;
+  if GDesktopBusy then
+    Exit;
+  if not Keyboard and (GGeneratedButtons <> 0) then
+  begin
+    if Usable(GGeneratedWindow) then
+      Result := GGeneratedWindow;
+    Exit;
+  end;
+  W := Disp.KeyboardWindow;
+  if Keyboard and Usable(W) then
+    Exit(TFmuxWindow(W));
+  if Keyboard and Usable(GGeneratedWindow) then
+    Exit(GGeneratedWindow);
+  for I := Disp.Windows.Count - 1 downto 0 do
+  begin
+    W := Disp.Windows[I];
+    if Usable(W) and (Keyboard or RectF(0, 0, W.Width, W.Height).Contains(W.ScreenToClient(P))) then
+      Exit(TFmuxWindow(W));
+  end;
+end;
+
+function LocalPointer(Kind: TWlPointerEvent; const P: TPointF; Bit, Delta: Integer): Boolean;
+var
+  W: TFmuxWindow;
+  Client: TPointF;
+  State: Integer;
+begin
+  Result := False;
+  W := LocalWindow(P, False);
+  if (W = nil) or not Assigned(W.FCreate.Motion) then
+    Exit;
+  Client := W.ScreenToClient(P);
+  GGeneratedWindow := W;
+  GGeneratedPoint := P;
+  State := Disp.ModState or GGeneratedMods;
+  if Kind = TWlPointerEvent.Down then
+    GGeneratedButtons := GGeneratedButtons or Bit
+  else if Kind = TWlPointerEvent.Up then
+    GGeneratedButtons := GGeneratedButtons and not Bit;
+  if Bit = 0 then
+    Bit := GGeneratedButtons;
+  Inc(GDispatching);
+  try
+    W.DoPointer(Kind, Client.X, Client.Y, State or Bit, Delta);
+    Result := True;
+  finally
+    Dec(GDispatching);
+  end;
+end;
+
+function WlGenMouseMove(X, Y: Single): Boolean; cdecl;
+begin
+  if IsNan(X) or IsNan(Y) or IsInfinite(X) or IsInfinite(Y) then
+    Exit(False);
+  if RemoteSelected then
+    Exit(RemoteMotion(X, Y));
+  Result := LocalPointer(TWlPointerEvent.Move, PointF(X, Y), 0, 0);
+end;
+
+function WlButton(Button: Integer; Down: Boolean): Boolean;
+const
+  Bits: array[1..3] of Integer = (FMUX_STATE_LEFT, FMUX_STATE_MIDDLE, FMUX_STATE_RIGHT);
+var
+  N: Integer;
+begin
+  if RemoteSelected then
+    Exit(RemoteButton(Button, Down));
+  N := MouseButtonNumber(Button);
+  if N = 0 then
+    Exit(False);
+  if Down then
+    Result := LocalPointer(TWlPointerEvent.Down, WlGetMousePos, Bits[N], 0)
+  else
+    Result := (GGeneratedButtons and Bits[N] <> 0) and
+      LocalPointer(TWlPointerEvent.Up, WlGetMousePos, Bits[N], 0);
+end;
+
+function WlGenMouseDown(Button: Integer): Boolean; cdecl;
+begin
+  Result := WlButton(Button, True);
+end;
+
+function WlGenMouseUp(Button: Integer): Boolean; cdecl;
+begin
+  Result := WlButton(Button, False);
+end;
+
+function WlGenMouseWheel(DX, DY: Single): Boolean; cdecl;
+var
+  H, V: Integer;
+begin
+  H := WheelSteps(DX);
+  V := WheelSteps(DY);
+  if ((V = 0) and (H = 0)) or ((DX <> 0) and (H = 0)) or ((DY <> 0) and (V = 0)) then
+    Exit(False);
+  if RemoteSelected then
+    Exit(RemoteWheel(H, V));
+  // FMX.Platform.Linux reads only Y. Follow X11's mapping for a horizontal-only wheel.
+  if V = 0 then
+    V := -H;
+  Result := LocalPointer(TWlPointerEvent.Wheel, WlGetMousePos, 0, 120 * V);
+end;
+
+function WlGenerateKey(Key: Cardinal; Ch: Char; State: Integer; Down: Boolean): Boolean;
+var
+  W: TFmuxWindow;
+  Kind: TWlKeyEvent;
+begin
+  Result := False;
+  if (Key > High(Word)) or ((Key = 0) and (Ch = #0)) then
+    Exit;
+  if RemoteSelected then
+    Exit(RemoteKey(Key, Ch, State, Down));
+  W := LocalWindow(TPointF.Zero, True);
+  if (W = nil) or not Assigned(W.FCreate.Key) then
+    Exit;
+  if Down then
+  begin
+    GGeneratedMods := GGeneratedMods or ModifierState(Key);
+    Kind := TWlKeyEvent.Down;
+  end
+  else
+  begin
+    GGeneratedMods := GGeneratedMods and not ModifierState(Key);
+    Kind := TWlKeyEvent.Up;
+  end;
+  W.DoKey(Kind, Key, Ch, State or Disp.ModState or GGeneratedMods);
+  Result := True;
+end;
+
+function WlGenKeyDown(Key: Cardinal; Ch: Char; State: Integer): Boolean; cdecl;
+begin
+  Result := WlGenerateKey(Key, Ch, State, True);
+end;
+
+function WlGenKeyUp(Key: Cardinal; Ch: Char; State: Integer): Boolean; cdecl;
+begin
+  Result := WlGenerateKey(Key, Ch, State, False);
+end;
+
+{$ENDREGION}
+
+
 
 {$REGION 'Input method'}
 
@@ -2187,6 +2489,17 @@ begin
   FMUX.Api.FmuxGetDisplayFromPoint := WlGetDisplayFromPoint;
   FMUX.Api.FmuxGetMousePos := WlGetMousePos; // partial: last position over an own window
   FMUX.Api.FmuxSetCursor := WlSetCursor;
+  ConfigureDesktop(WlFrame, WlBeginRemote, WlEndRemote);
+  FMUX.Api.FmuxTakeScreenshot := WlTakeScreenshot;
+  FMUX.Api.FmuxGetDefaultCursor := WlGetDefaultCursor;
+  FMUX.Api.FmuxGetCursor := WlGetCursor;
+  FMUX.Api.FmuxGetCursorBitmap := WlGetCursorBitmap;
+  FMUX.Api.FmuxGenMouseMove := WlGenMouseMove;
+  FMUX.Api.FmuxGenMouseDown := WlGenMouseDown;
+  FMUX.Api.FmuxGenMouseUp := WlGenMouseUp;
+  FMUX.Api.FmuxGenMouseWheel := WlGenMouseWheel;
+  FMUX.Api.FmuxGenKeyDown := WlGenKeyDown;
+  FMUX.Api.FmuxGenKeyUp := WlGenKeyUp;
 
   AssignClipboardApi(WlClipboardFormats, WlClipboardReadFormat, WlClipboardWriteFormats);
 

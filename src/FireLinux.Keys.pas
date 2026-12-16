@@ -1,7 +1,4 @@
-﻿{ FireLinux: native Wayland platform for Delphi FireMonkey on Linux.
-  Copyright (c) 2026 Fasday. MIT license, see LICENSE. }
-
-/// <summary>Keyboard mapping: XKB keysyms and Linux evdev key codes to FMX virtual keys (System.UITypes vk*).
+﻿/// <summary>Keyboard mapping: XKB keysyms and Linux evdev key codes to FMX virtual keys (System.UITypes vk*).
 /// </summary>
 unit FireLinux.Keys;
 
@@ -11,6 +8,11 @@ interface
 /// by their keysym; character keys by their position (evdev code, as on a US keyboard, so shortcuts such as Ctrl+C
 /// work with any layout - Windows does the same with its virtual keys); 0 if there is none.</summary>
 function KeyToVirtualKey(const AKeysym, AEvdevCode: UInt32): Word;
+
+// For generated input, prefer a character when supplied, otherwise the FMX virtual key.
+function VirtualKeySym(Key: Cardinal; Ch: Char): Cardinal;
+
+function VirtualKeyEvdev(Key: Cardinal): Cardinal;
 
 implementation
 
@@ -101,4 +103,71 @@ begin
   end;
 end;
 
+function VirtualKeyEvdev(Key: Cardinal): Cardinal;
+var
+  M: TKeyMap;
+begin
+  for M in CEvdevMap do
+    if M.Vk = Key then
+      Exit(M.Code);
+  Result := 0;
+end;
+
+function VirtualKeySym(Key: Cardinal; Ch: Char): Cardinal;
+var
+  M: TKeyMap;
+begin
+  case Ord(Ch) of
+    8:
+      Exit($FF08);
+    9:
+      Exit($FF09);
+    10, 13:
+      Exit($FF0D);
+    27:
+      Exit($FF1B);
+    32..126, 160..255:
+      Exit(Ord(Ch));
+    256..$D7FF, $E000..$FFFF:
+      Exit($1000000 or Ord(Ch));
+  end;
+  case Key of
+    vkA..vkZ:
+      Exit(Key - vkA + Ord('a'));
+    vk0..vk9, vkSpace:
+      Exit(Key);
+    vkF1..vkF24:
+      Exit($FFBE + Key - vkF1);
+    vkMenu:
+      Exit($FFE9);
+    vkBackslash:
+      Exit(92);
+    vkQuote:
+      Exit(39);
+    vkSemicolon:
+      Exit(59);
+    vkTilde:
+      Exit(96);
+    vkLeftBracket:
+      Exit(91);
+    vkRightBracket:
+      Exit(93);
+    vkComma:
+      Exit(44);
+    vkPeriod:
+      Exit(46);
+    vkSlash:
+      Exit(47);
+    vkMinus:
+      Exit(45);
+    vkEqual:
+      Exit(61);
+  end;
+  for M in CKeysymMap do
+    if M.Vk = Key then
+      Exit(M.Code);
+  Result := 0;
+end;
+
 end.
+

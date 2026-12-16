@@ -26,6 +26,12 @@ type
 
 /// <summary>Assigns the canvas, text layout and bitmap codec functions of FMUX.Api.</summary>
 procedure AssignCairoApi;
+
+function FinishCairoPDF(Document: Pointer): Boolean;
+
+function CairoPDFPage(Context: Pointer): Boolean;
+
+procedure SetPrintLandscape(Context: Pointer; ShortEdge: Double);
 /// <summary>A cairo context over the pixels of a window frame (premultiplied BGRA, Stride bytes per row), scaled by
 /// Scale (buffer pixels per logical pixel). Free it with DestroyCairoFrame.</summary>
 
@@ -57,7 +63,16 @@ type
     Degenerate: Boolean;
   end;
 
+  TCairoPDF = class
+    Surface, UserData: Pointer;
+    Writer: TFmuxPDFWriter;
+    Failed: Boolean;
+    destructor Destroy; override;
+  end;
+
   TCairoContext = class
+    PDF: Boolean;
+    LandscapeEdge: Double;
     Surface, Cr: Pointer;
     Scale: Double;
     /// <summary>The current source already carries FMX's opacity (solid colors: TLinuxCanvas multiplies it into the
@@ -67,6 +82,7 @@ type
     /// error state, so it keeps the previous matrix and nothing is drawn until the next valid one.</summary>
     Degenerate: Boolean;
     States: TList<TCairoState>;
+    constructor CreatePDF(Doc: TCairoPDF);
     constructor Create(Bits: Pointer; Width, Height, Stride: Integer; AScale: Double);
     destructor Destroy; override;
     procedure CreateCr;
@@ -89,6 +105,121 @@ type
 function C(Context: Pointer): TCairoContext; inline;
 begin
   Result := TCairoContext(Context);
+end;
+
+// FMXLinux names the document surface "PDFContext". FmuxCreateContext
+// creates a separate drawing context on this surface for each BeginScene.
+function WritePDF(Closure, Data: Pointer; Count: Cardinal): Integer; cdecl;
+const
+  WriteError = 11; // CAIRO_STATUS_WRITE_ERROR
+var
+  Doc: TCairoPDF;
+begin
+  Doc := TCairoPDF(Closure);
+  Result := WriteError;
+  if Doc.Failed then
+    Exit;
+  try
+    if (Count = 0) or Doc.Writer(Doc.UserData, Data, Count) then
+      Exit(0);
+  except
+    // Do not unwind a Delphi exception through Cairo's C frames.
+    on E: Exception do
+      WlLogOnce('pdf-writer', E.Message);
+  end;
+  Doc.Failed := True;
+end;
+
+destructor TCairoPDF.Destroy;
+begin
+  if Surface <> nil then
+  begin
+    cairo_surface_finish(Surface);
+    cairo_surface_destroy(Surface);
+  end;
+  inherited;
+end;
+
+function CreatePDFContext(UserData: Pointer; Writer: TFmuxPDFWriter; W, H: Single): Pointer; cdecl;
+var
+  Doc: TCairoPDF;
+begin
+  Result := nil;
+  if not Assigned(Writer) or not (W > 0) or not (H > 0) or IsInfinite(W) or IsInfinite(H) then
+    Exit;
+  try
+    LoadPDFLibrary;
+    Doc := TCairoPDF.Create;
+    try
+      Doc.UserData := UserData;
+      Doc.Writer := Writer;
+      Doc.Surface := cairo_pdf_surface_create_for_stream(@WritePDF, Doc, W, H);
+      if cairo_surface_status(Doc.Surface) <> 0 then
+        Exit;
+      Result := Doc;
+      Doc := nil;
+    finally
+      Doc.Free;
+    end;
+  except
+    on E: Exception do
+      WlLogOnce('pdf-create', E.Message);
+  end;
+end;
+
+function FinishCairoPDF(Document: Pointer): Boolean;
+var
+  Doc: TCairoPDF;
+begin
+  Doc := Document;
+  if Doc = nil then
+    Exit(False);
+  // Final font subsets and the cross reference table are written by finish.
+  cairo_surface_finish(Doc.Surface);
+  Result := not Doc.Failed and (cairo_surface_status(Doc.Surface) = 0);
+end;
+
+procedure DestroyPDFContext(Document: Pointer); cdecl;
+begin
+  if Document = nil then
+    Exit;
+  try
+    if not FinishCairoPDF(Document) then
+      WlLogOnce('pdf-finish', 'Could not finish PDF stream');
+  finally
+    TCairoPDF(Document).Free;
+  end;
+end;
+
+constructor TCairoContext.CreatePDF(Doc: TCairoPDF);
+begin
+  inherited Create;
+  Scale := 1;
+  PDF := True;
+  Surface := cairo_surface_reference(Doc.Surface);
+  States := TList<TCairoState>.Create;
+  CreateCr;
+end;
+
+function CairoPDFPage(Context: Pointer): Boolean;
+begin
+  Result := IsCairoContext(Context) and C(Context).PDF and (cairo_status(C(Context).Cr) = 0);
+  if Result then
+  begin
+    cairo_show_page(C(Context).Cr);
+    Result := cairo_status(C(Context).Cr) = 0;
+  end;
+end;
+
+procedure PDFContextNewPage(Context: Pointer); cdecl;
+begin
+  if not CairoPDFPage(Context) then
+    WlLogOnce('pdf-page', 'Could not write PDF page');
+end;
+
+procedure SetPrintLandscape(Context: Pointer; ShortEdge: Double);
+begin
+  C(Context).LandscapeEdge := ShortEdge;
 end;
 
 constructor TCairoContext.Create(Bits: Pointer; Width, Height, Stride: Integer; AScale: Double);
@@ -152,8 +283,10 @@ function CreateContext(Bitmap: Pointer): Pointer; cdecl;
 var
   B: PFmuxBitmap;
 begin
-  B := Bitmap;
   Result := nil;
+  if (Bitmap <> nil) and (PPointer(Bitmap)^ = Pointer(TCairoPDF)) then
+    Exit(TCairoContext.CreatePDF(TCairoPDF(Bitmap)));
+  B := Bitmap;
   if B <> nil then
     Result := CreateCairoFrame(B.Data, B.Width, B.Height, B.Width * 4, 1);
 end;
@@ -201,6 +334,17 @@ begin
   M.YY := M22 * S;
   M.X0 := M31 * S;
   M.Y0 := M32 * S;
+  if C(Context).LandscapeEdge > 0 then
+  begin
+    // TLinuxCanvas already rotates its printer matrix onto portrait paper.
+    // Undo that rotation when the PDF media box itself is landscape.
+    M.XX := M12;
+    M.XY := M22;
+    M.X0 := M32;
+    M.YX := -M11;
+    M.YY := -M21;
+    M.Y0 := C(Context).LandscapeEdge - M31;
+  end;
   Det := M.XX * M.YY - M.YX * M.XY;
   C(Context).Degenerate := IsNan(Det) or IsInfinite(Det) or (Abs(Det) < 1E-12) or IsNan(M.X0) or IsNan(M.Y0) or
     IsInfinite(M.X0) or IsInfinite(M.Y0);
@@ -406,12 +550,25 @@ begin
   end;
 end;
 
-function BitmapSurface(Bitmap: Pointer): Pointer;
+function BitmapSurface(Context, Bitmap: Pointer): Pointer;
 var
   B: PFmuxBitmap;
+  Source, Cr: Pointer;
 begin
   B := Bitmap;
-  Result := cairo_image_surface_create_for_data(B.Data, CAIRO_FORMAT_ARGB32, B.Width, B.Height, B.Width * 4);
+  Source := cairo_image_surface_create_for_data(B.Data, CAIRO_FORMAT_ARGB32, B.Width, B.Height, B.Width * 4);
+  if not C(Context).PDF then
+    Exit(Source);
+  // A PDF page can retain the image after the FMX bitmap is modified or freed.
+  Result := cairo_image_surface_create(CAIRO_FORMAT_ARGB32, B.Width, B.Height);
+  Cr := cairo_create(Result);
+  try
+    cairo_set_source_surface(Cr, Source, 0, 0);
+    cairo_paint(Cr);
+  finally
+    cairo_destroy(Cr);
+    cairo_surface_destroy(Source);
+  end;
 end;
 
 /// A bitmap that can be drawn: memory and a size.
@@ -435,7 +592,7 @@ begin
   B := Bitmap;
   if not BitmapUsable(B) then
     Exit;
-  Surface := BitmapSurface(Bitmap);
+  Surface := BitmapSurface(Context, Bitmap);
   Pattern := cairo_pattern_create_for_surface(Surface);
   try
     // Tile repeats the bitmap at its size from the rectangle's corner, TileOriginal draws it there once,
@@ -654,7 +811,7 @@ begin
   SY := EnsureRange(Floor(Src.Top), 0, B.Height - 1);
   SR := EnsureRange(Ceil(Src.Right), SX + 1, B.Width);
   SB := EnsureRange(Ceil(Src.Bottom), SY + 1, B.Height);
-  Surface := BitmapSurface(Bitmap);
+  Surface := BitmapSurface(Context, Bitmap);
   Sub := cairo_surface_create_for_rectangle(Surface, SX, SY, SR - SX, SB - SY);
   cairo_save(C(Context).Cr);
   try
@@ -1253,6 +1410,9 @@ end;
 
 procedure AssignCairoApi;
 begin
+  FMUX.Api.FmuxCreatePDFContext := CreatePDFContext;
+  FMUX.Api.FmuxDestroyPDFContext := DestroyPDFContext;
+  FMUX.Api.FmuxPDFContextNewPage := PDFContextNewPage;
   FMUX.Api.FmuxCreateContext := CreateContext;
   FMUX.Api.FmuxDestroyContext := DestroyCairoFrame;
   FMUX.Api.FmuxSave := Save;
