@@ -1,5 +1,4 @@
-﻿{ Shared FMUX callbacks for the X11 and Wayland backends. MIT license, see LICENSE. }
-unit FireLinux.Fmux;
+﻿unit FireLinux.Fmux;
 
 interface
 
@@ -10,7 +9,8 @@ implementation
 uses
   System.SysUtils, System.Types, System.UITypes, System.Math, FMX.Dialogs,
   FMX.DialogHelper, FMUX.Api, FireLinux.Cairo, FireLinux.Log, FireLinux.OpenGL,
-  FireLinux.RasterFrame, FireLinux.Dialogs, FireLinux.DialogTypes;
+  FireLinux.RasterFrame, FireLinux.Dialogs, FireLinux.DialogTypes,
+  FireLinux.FontManager, FireLinux.Ime;
 
 var
   GVersionInfo: TFmuxVersionInfo;
@@ -313,27 +313,6 @@ end;
 
 {$ENDREGION}
 
-function ClipboardHasImage: Boolean; cdecl;
-begin
-  Result := False;
-end;
-
-procedure ClipboardGetImage(Data: Pointer; var W, H: Integer); cdecl;
-begin
-  W := 0;
-  H := 0;
-end;
-
-function ClipboardHasCustom(Format: PChar): Boolean; cdecl;
-begin
-  Result := False;
-end;
-
-procedure ClipboardGetCustom(Format: PChar; Data: Pointer; var Size: Integer); cdecl;
-begin
-  Size := 0;
-end;
-
 procedure AddTooltip(Wnd: Pointer; Text: PChar); cdecl;
 begin
 end;
@@ -364,10 +343,6 @@ begin
   FMUX.Api.FmuxBitmapDestroy := BitmapDestroy;
   FMUX.Api.FmuxGetBitmapInfo := GetBitmapInfo;
   FMUX.Api.FmuxCanvasDrawBitmap := CanvasDrawBitmap;
-  FMUX.Api.FmuxClipboardHasImage := ClipboardHasImage; // partial: no images yet (always False)
-  FMUX.Api.FmuxClipboardGetImage := ClipboardGetImage; // partial: no images yet
-  FMUX.Api.FmuxClipboardHasCustom := ClipboardHasCustom; // partial: no custom formats yet (always False)
-  FMUX.Api.FmuxClipboardGetCustom := ClipboardGetCustom; // partial: no custom formats yet
   FMUX.Api.FmuxMessageDialog := MessageDialog; // partial: FMX's own dialog form (or the dialog backend's)
   FMUX.Api.FmuxInputQuery := InputQuery; // partial: the dialog backend's (FMX uses its own form anyway)
   FMUX.Api.FmuxFilesDialog := FilesDialog;
@@ -375,6 +350,7 @@ begin
   FMUX.Api.FmuxCreateThreadContext := CreateThreadOpenGLContext;
   FMUX.Api.FmuxMakeCurrentContext := MakeOpenGLContextCurrent;
   AssignCairoApi;
+  AssignFontApi;
 end;
 
 end.

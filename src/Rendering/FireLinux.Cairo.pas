@@ -1,7 +1,4 @@
-﻿{ FireLinux: Cairo raster canvas, Pango text and GdkPixbuf codecs.
-  Written by Hemul GM. Copyright (c) 2026 Fasday and contributors. MIT license, see LICENSE. }
-
-/// <summary>FMX's default Linux canvas (FMX.Canvas.Linux, TLinuxCanvas: used when GlobalUseSkia is False) served
+﻿/// <summary>FMX's default Linux canvas (FMX.Canvas.Linux, TLinuxCanvas: used when GlobalUseSkia is False) served
 /// through the FMUX canvas, text layout and bitmap codec functions, on the system's cairo, Pango and
 /// gdk-pixbuf (loaded at run time, FireLinux.CairoApi).</summary>
 /// <remarks>The FMUX context handle is a TCairoContext: over a window frame (CreateCairoFrame, made by
@@ -14,7 +11,7 @@ unit FireLinux.Cairo;
 interface
 
 uses
-  System.Types;
+  System.Types, System.SysUtils;
 
 type
   /// <summary>An FMUX bitmap: plain memory, premultiplied BGRA (as CAIRO_FORMAT_ARGB32), 4 bytes per pixel, no
@@ -27,7 +24,7 @@ type
 
   PFmuxBitmap = ^TFmuxBitmap;
 
-/// <summary>Assigns the canvas, text layout, bitmap codec and font functions of FMUX.Api.</summary>
+/// <summary>Assigns the canvas, text layout and bitmap codec functions of FMUX.Api.</summary>
 procedure AssignCairoApi;
 /// <summary>A cairo context over the pixels of a window frame (premultiplied BGRA, Stride bytes per row), scaled by
 /// Scale (buffer pixels per logical pixel). Free it with DestroyCairoFrame.</summary>
@@ -43,10 +40,14 @@ function IsCairoContext(Context: Pointer): Boolean;
 
 procedure CairoDrawBitmap(Context, Bitmap: Pointer; Src, Dst: System.Types.TRectF; Opacity: Single; HighSpeed: Boolean); cdecl;
 
+function EncodeBitmapPng(Pixels: Pointer; W, H, MaxBytes: Integer; out Bytes: TBytes): Boolean;
+
+function DecodeBitmapBytes(const Bytes: TBytes; MaxPixels: Integer; out W, H: Integer; out Pixels: TBytes): Boolean;
+
 implementation
 
 uses
-  System.SysUtils, System.UITypes, System.Math, System.Generics.Collections,
+  System.Classes, System.UITypes, System.Math, System.Generics.Collections,
   FMUX.Api, FireLinux.CairoApi, FireLinux.Log;
 
 type
@@ -84,9 +85,6 @@ type
     function ByteIndex(Index: Integer): Integer;
     function CharIndex(Index, Trailing: Integer): Integer;
   end;
-
-var
-  GFontNames: TArray<string>;
 
 function C(Context: Pointer): TCairoContext; inline;
 begin
@@ -921,20 +919,33 @@ var
   I: Integer;
   R: TPangoRectangle;
   T: TCairoText;
+  Bounds: TRectF;
+  Previous: PRectF;
 begin
   Result := 0;
   if (Layout = nil) or (Region = nil) or (Pos < 0) then
     Exit;
   T := TCairoText(Layout);
+  Previous := nil;
   Count := Max(0, Min(Count, System.Length(T.Text) - Pos));
   for I := 0 to Count - 1 do
   begin
     pango_layout_index_to_pos(T.Layout, T.ByteIndex(Pos + I), @R);
-    Region^ := RectF(Min(R.X, R.X + R.Width) / PANGO_SCALE, R.Y / PANGO_SCALE,
+    Bounds := RectF(Min(R.X, R.X + R.Width) / PANGO_SCALE, R.Y / PANGO_SCALE,
       Max(R.X, R.X + R.Width) / PANGO_SCALE, (R.Y + R.Height) / PANGO_SCALE);
+    // FMX uses contiguous regions to find each visual line of a preedit paragraph.
+    if (Previous <> nil) and (Previous.Top = Bounds.Top) and (Previous.Bottom = Bounds.Bottom) and
+      (Previous.Right >= Bounds.Left) and (Bounds.Right >= Previous.Left) then
+    begin
+      Previous.Left := Min(Previous.Left, Bounds.Left);
+      Previous.Right := Max(Previous.Right, Bounds.Right);
+      Continue;
+    end;
+    Region^ := Bounds;
+    Previous := Region;
     Inc(Region);
+    Inc(Result);
   end;
-  Result := Count;
 end;
 
 function TextToPath(Layout: Pointer; Pts: PFmuxPathPoint; Count: Integer): Integer; cdecl;
@@ -994,7 +1005,22 @@ begin
   end;
 end;
 
-function BitmapLoad(ReadFunc: TFmuxReadFunc; Param: Pointer; var W, H: Integer; var Bits: Pointer): Pointer; cdecl;
+type
+  PBitmapLoadLimit = ^TBitmapLoadLimit;
+
+  TBitmapLoadLimit = record
+    MaxPixels: Integer;
+    Rejected: Boolean;
+  end;
+
+procedure BitmapSizePrepared(Loader: Pointer; Width, Height: Integer; Limit: PBitmapLoadLimit); cdecl;
+begin
+  Limit.Rejected := Limit.Rejected or (Width <= 0) or (Height <= 0) or (Int64(Width) * Height > Limit.MaxPixels);
+  if Limit.Rejected then
+    gdk_pixbuf_loader_set_size(Loader, 1, 1);
+end;
+
+function LoadBitmap(ReadFunc: TFmuxReadFunc; Param: Pointer; var W, H: Integer; var Bits: Pointer; MaxPixels: Integer): Pointer;
 var
   Loader, Pixbuf, Err: Pointer;
   Buffer: array[0..65535] of Byte;
@@ -1004,6 +1030,7 @@ var
   Dst: PCardinal;
   A, R, G, Blue: Cardinal;
   Closed: Boolean;
+  Limit: TBitmapLoadLimit;
 begin
   LoadGraphicsLibraries;
   Result := nil;
@@ -1011,6 +1038,12 @@ begin
   W := 0;
   H := 0;
   Loader := gdk_pixbuf_loader_new;
+  if Loader = nil then
+    Exit;
+  Limit.MaxPixels := MaxPixels;
+  Limit.Rejected := False;
+  if MaxPixels > 0 then
+    g_signal_connect_data(Loader, 'size-prepared', @BitmapSizePrepared, @Limit, nil, 0);
   B := nil;
   Err := nil;
   Closed := False;
@@ -1022,18 +1055,20 @@ begin
       N := Min(Remaining, SizeOf(Buffer));
       if ReadFunc(Param, @Buffer[0], N) <> 0 then
         Exit;
-      if gdk_pixbuf_loader_write(Loader, @Buffer[0], N, @Err) = 0 then
+      if (gdk_pixbuf_loader_write(Loader, @Buffer[0], N, @Err) = 0) or Limit.Rejected then
         Exit;
       Dec(Remaining, N);
     end;
     Closed := True;
-    if gdk_pixbuf_loader_close(Loader, @Err) = 0 then
+    if (gdk_pixbuf_loader_close(Loader, @Err) = 0) or Limit.Rejected then
       Exit;
     Pixbuf := gdk_pixbuf_loader_get_pixbuf(Loader);
     if Pixbuf = nil then
       Exit;
     W := gdk_pixbuf_get_width(Pixbuf);
     H := gdk_pixbuf_get_height(Pixbuf);
+    if (MaxPixels > 0) and (Int64(W) * H > MaxPixels) then
+      Exit;
     B := FmuxBitmapCreate(W, H, nil);
     Stride := gdk_pixbuf_get_rowstride(Pixbuf);
     Channels := gdk_pixbuf_get_n_channels(Pixbuf);
@@ -1065,6 +1100,11 @@ begin
       g_error_free(Err);
     g_object_unref(Loader);
   end;
+end;
+
+function BitmapLoad(ReadFunc: TFmuxReadFunc; Param: Pointer; var W, H: Integer; var Bits: Pointer): Pointer; cdecl;
+begin
+  Result := LoadBitmap(ReadFunc, Param, W, H, Bits, 0);
 end;
 
 function BitmapSave(WriteFunc: TFmuxReadFunc; Param: Pointer; W, H: Integer; Bits: Pointer; Extension: PChar): Boolean; cdecl;
@@ -1136,33 +1176,79 @@ begin
   end;
 end;
 
-function GetFontCount: Integer; cdecl;
+type
+  PBitmapBufferWriter = ^TBitmapBufferWriter;
+
+  TBitmapBufferWriter = record
+    Stream: TBytesStream;
+    MaxBytes: Integer;
+  end;
+
+function WriteBitmapBytes(Param, Data: Pointer; Size: LongWord): Integer; cdecl;
 var
-  Families: Pointer;
-  Family: PPointer;
-  I, Count: Integer;
+  Writer: PBitmapBufferWriter;
 begin
-  LoadGraphicsLibraries;
-  pango_font_map_list_families(pango_cairo_font_map_get_default, @Families, @Count);
+  Writer := Param;
+  if Writer.Stream.Size + Int64(Size) > Writer.MaxBytes then
+    Exit(-1);
+  Writer.Stream.WriteBuffer(Data^, Size);
+  Result := 0;
+end;
+
+function ReadBitmapBytes(Param, Data: Pointer; Size: LongWord): Integer; cdecl;
+var
+  Stream: TBytesStream;
+begin
+  Stream := TBytesStream(Param);
+  if Data = nil then
+    Exit(Stream.Size);
+  if Stream.Read(Data^, Size) = Integer(Size) then
+    Result := 0
+  else
+    Result := -1;
+end;
+
+function EncodeBitmapPng(Pixels: Pointer; W, H, MaxBytes: Integer; out Bytes: TBytes): Boolean;
+var
+  Writer: TBitmapBufferWriter;
+begin
+  Writer.Stream := TBytesStream.Create;
+  Writer.MaxBytes := MaxBytes;
   try
-    SetLength(GFontNames, Count);
-    Family := Families;
-    for I := 0 to Count - 1 do
-    begin
-      GFontNames[I] := string(UTF8String(pango_font_family_get_name(Family^)));
-      Inc(Family);
-    end;
-    Result := Count;
+    Result := BitmapSave(WriteBitmapBytes, @Writer, W, H, Pixels, 'png');
+    if Result then
+      Bytes := Copy(Writer.Stream.Bytes, 0, Writer.Stream.Size);
   finally
-    g_free(Families);
+    Writer.Stream.Free;
   end;
 end;
 
-function GetFontName(Index: Integer): PChar; cdecl;
+function DecodeBitmapBytes(const Bytes: TBytes; MaxPixels: Integer; out W, H: Integer; out Pixels: TBytes): Boolean;
+var
+  Stream: TBytesStream;
+  Bitmap, Bits: Pointer;
 begin
-  Result := nil;
-  if (Index >= 0) and (Index < Length(GFontNames)) then
-    Result := PChar(GFontNames[Index]);
+  W := 0;
+  H := 0;
+  Stream := TBytesStream.Create(Bytes);
+  try
+    Bitmap := LoadBitmap(ReadBitmapBytes, Stream, W, H, Bits, MaxPixels);
+    Result := Bitmap <> nil;
+    if not Result then
+    begin
+      W := 0;
+      H := 0;
+      Exit;
+    end;
+    try
+      SetLength(Pixels, NativeInt(W) * H * 4);
+      Move(Bits^, Pixels[0], Length(Pixels));
+    finally
+      FmuxBitmapDestroy(Bitmap);
+    end;
+  finally
+    Stream.Free;
+  end;
 end;
 
 procedure AssignCairoApi;
@@ -1202,8 +1288,6 @@ begin
   FMUX.Api.FmuxLayoutToPath := TextToPath;
   FMUX.Api.FmuxBitmapLoad := BitmapLoad;
   FMUX.Api.FmuxBitmapSave := BitmapSave;
-  FMUX.Api.FmuxGetFontCount := GetFontCount; // partial: the system's font families
-  FMUX.Api.FmuxGetFontName := GetFontName; // partial: names of FmuxGetFontCount (custom fonts: not yet)
 end;
 
 end.

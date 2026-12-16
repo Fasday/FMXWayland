@@ -1,8 +1,9 @@
-﻿{ FireLinux: minimal LP64 Xlib bindings, loaded only for the X11 backend.
-  Copyright (c) 2026 Fasday. MIT license, see LICENSE. }
-unit FireLinux.X11.Xlib;
+﻿unit FireLinux.X11.Xlib;
 
 interface
+
+uses
+  System.SysUtils;
 
 {$ALIGN 8}
 
@@ -27,6 +28,28 @@ type
   end;
 
   TXRectangles = TArray<TXRectangle>;
+
+  TXPoint = record
+    X, Y: SmallInt;
+  end;
+
+  TXWindowAttributes = record
+    X, Y, Width, Height, BorderWidth, Depth: Integer;
+    Visual: Pointer;
+    Root: TXID;
+    WindowClass, BitGravity, WinGravity, BackingStore: Integer;
+    BackingPlanes, BackingPixel: TXID;
+    SaveUnder: Integer;
+    Colormap: TXID;
+    MapInstalled, MapState: Integer;
+    AllEventMasks, YourEventMask, DoNotPropagateMask: NativeInt;
+    OverrideRedirect: Integer;
+    Screen: Pointer;
+  end;
+
+  TXIMCallback = record
+    ClientData, Callback: Pointer;
+  end;
 
   TXAnyEvent = record
     Kind: Integer;
@@ -85,6 +108,11 @@ type
     Data: array[0..4] of NativeInt;
   end;
 
+  TXDestroyEvent = record
+    Header: TXAnyEvent;
+    Window: TXID;
+  end;
+
   TXSelectionEvent = record
     Header: TXAnyEvent;
     Selection, Target, Prop, Time: TXID;
@@ -117,6 +145,8 @@ type
         (Prop: TXPropertyEvent);
       9:
         (Reparent: TXReparentEvent);
+      10:
+        (Destroy: TXDestroyEvent);
   end;
 
   PXEvent = ^TXEvent;
@@ -162,6 +192,8 @@ var
   XCreateSimpleWindow: function(D: Pointer; Parent: TXID; X, Y: Integer; W, H, Border: Cardinal; BorderPixel, Background: NativeUInt): TXID; cdecl;
   XCreateWindowNative: function(D: Pointer; Parent: TXID; X, Y: Integer; W, H, Border: Cardinal; Depth: Integer; WindowClass: Cardinal; Visual: Pointer; Mask: NativeUInt; Attr: Pointer): TXID; cdecl;
   XChangeWindowAttributes: function(D: Pointer; W: TXID; Mask: NativeUInt; Attr: Pointer): Integer; cdecl;
+  XGetWindowAttributes: function(D: Pointer; W: TXID; var Attr: TXWindowAttributes): Integer; cdecl;
+  XMaxRequestSize: function(D: Pointer): NativeInt; cdecl;
   XSelectInput: function(D: Pointer; W: TXID; Mask: NativeInt): Integer; cdecl;
   XDestroyWindow: function(D: Pointer; W: TXID): Integer; cdecl;
   XMapRaised: function(D: Pointer; W: TXID): Integer; cdecl;
@@ -170,6 +202,7 @@ var
   XLowerWindow: function(D: Pointer; W: TXID): Integer; cdecl;
   XMoveResizeWindow: function(D: Pointer; W: TXID; X, Y: Integer; Width, Height: Cardinal): Integer; cdecl;
   XStoreName: function(D: Pointer; W: TXID; Name: PAnsiChar): Integer; cdecl;
+  XGetAtomName: function(D: Pointer; A: TXID): PAnsiChar; cdecl;
   XInternAtom: function(D: Pointer; Name: PAnsiChar; OnlyIfExists: Integer): TXID; cdecl;
   XSetWMProtocols: function(D: Pointer; W: TXID; Protocols: PXID; Count: Integer): Integer; cdecl;
   XSetTransientForHint: function(D: Pointer; W, Parent: TXID): Integer; cdecl;
@@ -187,6 +220,27 @@ var
   XGrabPointer: function(D: Pointer; W: TXID; OwnerEvents: Integer; Mask: Cardinal; PointerMode, KeyboardMode: Integer; Confine, Cursor, Time: TXID): Integer; cdecl;
   XUngrabPointer: function(D: Pointer; Time: TXID): Integer; cdecl;
   XLookupString: function(E: Pointer; Buffer: PAnsiChar; Size: Integer; Sym: PXID; Compose: Pointer): Integer; cdecl;
+  XFilterEvent: function(E: PXEvent; Window: TXID): Integer; cdecl;
+  XSupportsLocale: function: Integer; cdecl;
+  XSetLocaleModifiers: function(Modifiers: PAnsiChar): PAnsiChar; cdecl;
+  XOpenIM: function(D, Database: Pointer; ResourceName, ResourceClass: PAnsiChar): Pointer; cdecl;
+  XCloseIM: function(IM: Pointer): Integer; cdecl;
+  // Delphi procedural variables cannot use varargs. These calls pass only integer and pointer
+  // arguments on the LP64 C ABI and supply an explicit nil terminator.
+  XGetIMValues: function(IM: Pointer; Name: PAnsiChar; Value, Stop: Pointer): PAnsiChar; cdecl;
+  XSetIMValues: function(IM: Pointer; Name: PAnsiChar; Value, Stop: Pointer): PAnsiChar; cdecl;
+  XCreateIC: function(IM: Pointer; StyleName: PAnsiChar; Style: TXID; ClientName: PAnsiChar; Client: TXID; FocusName: PAnsiChar; Focus: TXID; PreeditName: PAnsiChar; Preedit, Stop: Pointer): Pointer; cdecl;
+  XVaCreateNestedList: function(Unused: Integer; Name1: PAnsiChar; Value1: Pointer; Name2: PAnsiChar; Value2: Pointer; Name3: PAnsiChar; Value3: Pointer; Name4: PAnsiChar; Value4, Stop: Pointer): Pointer; cdecl;
+  XGetICValues: function(IC: Pointer; Name: PAnsiChar; Value, Stop: Pointer): PAnsiChar; cdecl;
+  XSetICValues: function(IC: Pointer; Name: PAnsiChar; Value, Stop: Pointer): PAnsiChar; cdecl;
+  XDestroyIC: procedure(IC: Pointer); cdecl;
+  XSetICFocus: procedure(IC: Pointer); cdecl;
+  XUnsetICFocus: procedure(IC: Pointer); cdecl;
+  Xutf8ResetIC: function(IC: Pointer): PAnsiChar; cdecl;
+  Xutf8LookupString: function(IC: Pointer; E: Pointer; Buffer: PAnsiChar; Size: Integer; Sym: PXID; Status: PInteger): Integer; cdecl;
+  XCreateFontSet: function(D: Pointer; Pattern: PAnsiChar; Missing: PPointer; Count: PInteger; DefaultString: PPointer): Pointer; cdecl;
+  XFreeFontSet: procedure(D, Fonts: Pointer); cdecl;
+  XFreeStringList: procedure(List: Pointer); cdecl;
   XRefreshKeyboardMapping: function(E: Pointer): Integer; cdecl;
   XCreateGC: function(D: Pointer; Drawable: TXID; Mask: NativeUInt; Values: Pointer): Pointer; cdecl;
   XFreeGC: function(D, GC: Pointer): Integer; cdecl;
@@ -202,6 +256,10 @@ var
   XConvertSelection: function(D: Pointer; Selection, Target, Prop, Requestor, Time: TXID): Integer; cdecl;
 
 procedure LoadXlib;
+
+function ReadXProperty(D: Pointer; W, Prop: TXID; out Typ: TXID; out Format: Integer; MaxWords: NativeInt = 4 * 1024 * 1024): TBytes;
+
+procedure AddXEventMask(D: Pointer; W: TXID; Mask: NativeInt);
 /// <summary>Standard premultiplied ARGB32 visual, validated with XRender; nil if unavailable.</summary>
 
 function FindARGBVisual(D: Pointer; Screen: Integer): Pointer;
@@ -214,7 +272,7 @@ procedure SetXShape(D: Pointer; W: TXID; const Rects: TXRectangles);
 implementation
 
 uses
-  System.SysUtils, Posix.Dlfcn;
+  Posix.Dlfcn;
 
 var
   GLib: NativeUInt;
@@ -255,6 +313,8 @@ begin
   XCreateSimpleWindow := Sym('XCreateSimpleWindow');
   XCreateWindowNative := Sym('XCreateWindow');
   XChangeWindowAttributes := Sym('XChangeWindowAttributes');
+  XGetWindowAttributes := Sym('XGetWindowAttributes');
+  XMaxRequestSize := Sym('XMaxRequestSize');
   XSelectInput := Sym('XSelectInput');
   XDestroyWindow := Sym('XDestroyWindow');
   XMapRaised := Sym('XMapRaised');
@@ -263,6 +323,7 @@ begin
   XLowerWindow := Sym('XLowerWindow');
   XMoveResizeWindow := Sym('XMoveResizeWindow');
   XStoreName := Sym('XStoreName');
+  XGetAtomName := Sym('XGetAtomName');
   XInternAtom := Sym('XInternAtom');
   XSetWMProtocols := Sym('XSetWMProtocols');
   XSetTransientForHint := Sym('XSetTransientForHint');
@@ -280,6 +341,25 @@ begin
   XGrabPointer := Sym('XGrabPointer');
   XUngrabPointer := Sym('XUngrabPointer');
   XLookupString := Sym('XLookupString');
+  XFilterEvent := Sym('XFilterEvent');
+  XSupportsLocale := Sym('XSupportsLocale');
+  XSetLocaleModifiers := Sym('XSetLocaleModifiers');
+  XOpenIM := Sym('XOpenIM');
+  XCloseIM := Sym('XCloseIM');
+  XGetIMValues := Sym('XGetIMValues');
+  XSetIMValues := Sym('XSetIMValues');
+  XCreateIC := Sym('XCreateIC');
+  XVaCreateNestedList := Sym('XVaCreateNestedList');
+  XGetICValues := Sym('XGetICValues');
+  XSetICValues := Sym('XSetICValues');
+  XDestroyIC := Sym('XDestroyIC');
+  XSetICFocus := Sym('XSetICFocus');
+  XUnsetICFocus := Sym('XUnsetICFocus');
+  Xutf8ResetIC := Sym('Xutf8ResetIC');
+  Xutf8LookupString := Sym('Xutf8LookupString');
+  XCreateFontSet := Sym('XCreateFontSet');
+  XFreeFontSet := Sym('XFreeFontSet');
+  XFreeStringList := Sym('XFreeStringList');
   XRefreshKeyboardMapping := Sym('XRefreshKeyboardMapping');
   XCreateGC := Sym('XCreateGC');
   XFreeGC := Sym('XFreeGC');
@@ -316,6 +396,49 @@ var
   XRenderFindVisualFormat: function(D, Visual: Pointer): PXRenderPictFormat; cdecl;
   XShapeQueryExtension: function(D: Pointer; EventBase, ErrorBase: PInteger): Integer; cdecl;
   XShapeCombineRectangles: procedure(D: Pointer; W: TXID; Kind, X, Y: Integer; Rectangles: Pointer; Count, Operation, Ordering: Integer); cdecl;
+
+function ReadXProperty(D: Pointer; W, Prop: TXID; out Typ: TXID; out Format: Integer; MaxWords: NativeInt): TBytes;
+var
+  Count, Left: TXID;
+  P: Pointer;
+  Size: NativeInt;
+begin
+  Result := nil;
+  P := nil;
+  Typ := 0;
+  Format := 0;
+  if XGetWindowProperty(D, W, Prop, 0, MaxWords, 0, 0,
+    @Typ, @Format, @Count, @Left, @P) <> 0 then
+    Exit;
+  try
+    if Left <> 0 then
+    begin
+      Typ := 0;
+      Format := 0;
+      Exit;
+    end;
+    if P = nil then
+      Exit;
+    if Format = 32 then
+      Size := Count * SizeOf(NativeUInt)
+    else
+      Size := NativeInt(Count) * (Format div 8);
+    SetLength(Result, Size);
+    if Size > 0 then
+      Move(P^, Result[0], Size);
+  finally
+    if P <> nil then
+      XFree(P);
+  end;
+end;
+
+procedure AddXEventMask(D: Pointer; W: TXID; Mask: NativeInt);
+var
+  Attr: TXWindowAttributes;
+begin
+  if (XGetWindowAttributes(D, W, Attr) <> 0) and (Attr.YourEventMask and Mask <> Mask) then
+    XSelectInput(D, W, Attr.YourEventMask or Mask);
+end;
 
 function FindARGBVisual(D: Pointer; Screen: Integer): Pointer;
 var

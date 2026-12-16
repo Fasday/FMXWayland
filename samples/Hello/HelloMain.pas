@@ -235,7 +235,7 @@ implementation
 
 uses
   System.UIConsts, System.DateUtils, System.IOUtils, FMX.Platform,
-  FMX.DialogService.Sync, FireLinux.Dialogs;
+  FMX.DialogService.Sync, FMUX.Api, FireLinux.Dialogs;
 
 type
   // Same contract a renderer such as FastCanvas can declare without depending on FireLinux.
@@ -267,6 +267,10 @@ var
   Argument, TabName: string;
 begin
   SetTextCodePage(Output, CP_UTF8);
+  if FMUX.Api.IsWayland() then
+    TitleText.Text := 'Hello, Wayland!'
+  else
+    TitleText.Text := 'Hello, X11!';
   FTickStart := Now;
   QuitAfter := 0;
   for I := 1 to ParamCount do

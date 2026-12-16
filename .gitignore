@@ -44,3 +44,4 @@ desktop.ini
 /samples/Hello/Linux64/*
 *.dsv
 /codex-work/*
+/tests/*

@@ -1,7 +1,4 @@
-﻿{ FireLinux: native Wayland platform for Delphi FireMonkey on Linux.
-  Copyright (c) 2026 Fasday. MIT license, see LICENSE. }
-
-/// <summary>The FMUX API (the function pointers of FMUX.Api that FMX for Linux calls) implemented over
+﻿/// <summary>The FMUX API (the function pointers of FMUX.Api that FMX for Linux calls) implemented over
 /// FireLinux.Wayland.Platform.</summary>
 /// <remarks>
 /// <para>Windows: FMX's window handle (TLinuxWindowHandle.Window) is a TFmuxWindow, a TWlWindow that forwards the
@@ -37,15 +34,15 @@ procedure AssignWaylandApi;
 implementation
 
 uses
-  System.Types, System.Classes, System.UITypes, System.Math,
-  System.Messaging, System.Generics.Collections, FMX.Types, FMX.Graphics,
-  FMX.Forms, FMX.Controls, FMX.Platform,
-  FMX.Platform.Linux, FMUX.Api, FireLinux.Log, FireLinux.Posix,
+  System.Types, System.Classes, System.UITypes, System.Math, System.Messaging,
+  System.Generics.Collections, FMX.Types, FMX.Graphics, FMX.Forms, FMX.Controls,
+  FMX.Platform, FMX.Platform.Linux, FMUX.Api, FireLinux.Log, FireLinux.Posix,
   FireLinux.Wayland.Platform, FireLinux.Wayland.Native, FireLinux.Frame,
-  FireLinux.SystemFont, FireLinux.Cairo, FireLinux.RasterFrame, FireLinux.Dialogs,
-  FireLinux.OpenGL, FireLinux.Wayland.TextInput,
-  FireLinux.Wayland.Protocol.TextInputUnstableV3, FMX.Text, FMX.Edit, FMX.Memo,
-  FMX.Presentation.Style, FireLinux.Wayland.DragDrop, System.Rtti, FireLinux.Menus;
+  FireLinux.SystemFont, FireLinux.Cairo, FireLinux.RasterFrame,
+  FireLinux.Dialogs, FireLinux.OpenGL, FireLinux.Wayland.TextInput,
+  FireLinux.DragFormats, FireLinux.Wayland.Protocol.TextInputUnstableV3,
+  FMX.Text, FMX.Edit, FMX.Memo, FMX.Presentation.Style, FireLinux.Ime,
+  FireLinux.Wayland.DragDrop, System.Rtti, FireLinux.Menus, FireLinux.Clipboard;
 
 type
   /// <summary>An FMX window.</summary>
@@ -150,7 +147,6 @@ var
   GModalStack: TList<TFmuxWindow> = nil;
   // For each open portal dialog: the window exported as its parent (nil: none).
   GDialogParents: TList<TFmuxWindow> = nil;
-  GClipboardText: string;
   GDumpDir: string;
   GNativeServiceRegistered: Boolean = False;
   GCanvasKind: TFmuxCanvasKind = TFmuxCanvasKind.Unknown;
@@ -698,6 +694,7 @@ var
   Control: IControl;
   Watch: TDragSourceWatch;
   ComponentSource: Boolean;
+  Finished: TProc<TFireLinuxDragAction>;
 begin
   Source := GDragObject.Source;
   if Source is TComponent then
@@ -706,6 +703,8 @@ begin
     ((TComponent(Source).Owner <> nil) and (csDestroying in TComponent(Source).Owner.ComponentState))) then
     Source := nil;
   ComponentSource := Source is TComponent;
+  if GDragObject.Data.IsType<TFireLinuxDragData>then
+    Finished := GDragObject.Data.AsType<TFireLinuxDragData>.Finished;
   GDragObject := Default(TDragObject);
   GDragImage := Default(TWlDragImage);
   Watch := TDragSourceWatch.Create(nil);
@@ -723,6 +722,8 @@ begin
         if not ComponentSource or (Watch.Watched <> nil) then
           Control.DragEnd;
       end;
+      if Assigned(Finished) then
+        Finished(TFireLinuxDragAction(Ord(Operation)));
     except
       Application.HandleException(nil);
     end;
@@ -755,7 +756,9 @@ begin
     begin
       Drag := Default(TDragObject);
       Drag.Files := Copy(Data.Files);
-      if Data.Text <> '' then
+      if Data.Received.MimeType <> '' then
+        Drag.Data := TValue.From<TFireLinuxDragMime>(Data.Received)
+      else if Data.Text <> '' then
         Drag.Data := Data.Text;
     end;
     Op := TDragOperation.None;
@@ -783,7 +786,9 @@ begin
   Payload.Internal := True;
   Payload.Files := Copy(GDragObject.Files);
   if GDragObject.Data.IsType<string>then
-    Payload.Text := GDragObject.Data.AsString;
+    Payload.Text := GDragObject.Data.AsString
+  else if GDragObject.Data.IsType<TFireLinuxDragData>then
+    Payload.Custom := GDragObject.Data.AsType<TFireLinuxDragData>;
   try
     if (Win(Wnd) = nil) or not InputAllowed(Win(Wnd)) or
       not Disp.BeginDrag(Win(Wnd), Payload, EndFmDrag, GDragImage) then
@@ -1590,21 +1595,32 @@ end;
 
 {$REGION 'Clipboard'}
 
-function WlClipboardHasText: Boolean; cdecl;
+function WlClipboardFormats(const Candidates: array of string): TArray<string>;
+var
+  Display: TWlDisplay;
+  Mime: string;
+  Count: Integer;
 begin
-  Result := Disp.ClipboardHasText;
+  Display := Disp;
+  Count := 0;
+  SetLength(Result, Length(Candidates));
+  for Mime in Candidates do
+    if Display.ClipboardHasFormat(Mime) then
+    begin
+      Result[Count] := Mime;
+      Inc(Count);
+    end;
+  SetLength(Result, Count);
 end;
 
-function WlClipboardGetText: PChar; cdecl;
+function WlClipboardReadFormat(const Mime: string; out Bytes: TBytes): Boolean;
 begin
-  // The string lives until the next call (FMX copies it at once).
-  GClipboardText := Disp.ClipboardGetText;
-  Result := PChar(GClipboardText);
+  Result := Disp.ClipboardReadFormat(Mime, Bytes);
 end;
 
-procedure WlClipboardSetText(Text: PChar); cdecl;
+procedure WlClipboardWriteFormats(const Items: TClipboardItems);
 begin
-  Disp.ClipboardSetText(Text);
+  Disp.ClipboardWriteFormats(Items);
 end;
 
 {$ENDREGION}
@@ -1832,7 +1848,29 @@ begin
     Proc(Data, nil);
 end;
 
-procedure DeleteImeSurrounding(Before_, After_: Cardinal);
+function SetImeSelection(Control: TControl; Service: TTextService; Start, Count: Integer): Boolean;
+begin
+  Result := False;
+  if Control is TCustomEdit then
+  begin
+    TCustomEdit(Control).SelStart := Start;
+    if GImeData <> Pointer(Service) then
+      Exit;
+    TCustomEdit(Control).SelLength := Count;
+  end
+  else if Control is TCustomMemo then
+  begin
+    TCustomMemo(Control).SelStart := Start;
+    if GImeData <> Pointer(Service) then
+      Exit;
+    TCustomMemo(Control).SelLength := Count;
+  end
+  else
+    Exit;
+  Result := GImeData = Pointer(Service);
+end;
+
+procedure DeleteImeSurrounding(const Batch: TWaylandTextBatch);
 var
   Service: TTextService;
   TextInput: ITextInput;
@@ -1841,41 +1879,35 @@ var
   Document: string;
   Bounds: TRect;
   First, Last, BeforeCount, AfterCount, StartByte, EndByte: Integer;
+  Before_, After_: Cardinal;
 
   procedure SelectAndDelete(Start, Count: Integer);
   begin
-    if Count = 0 then
+    if (Count = 0) or not SetImeSelection(Control, Service, Start, Count) then
       Exit;
     if Control is TCustomEdit then
-    begin
-      TCustomEdit(Control).SelStart := Start;
-      if GImeData <> Pointer(Service) then
-        Exit;
-      TCustomEdit(Control).SelLength := Count;
-      if GImeData <> Pointer(Service) then
-        Exit;
-      TCustomEdit(Control).DeleteSelection;
-    end
+      TCustomEdit(Control).DeleteSelection
     else if Control is TCustomMemo then
-    begin
-      TCustomMemo(Control).SelStart := Start;
-      if GImeData <> Pointer(Service) then
-        Exit;
-      TCustomMemo(Control).SelLength := Count;
-      if GImeData <> Pointer(Service) then
-        Exit;
       TCustomMemo(Control).DeleteSelection;
-    end;
   end;
 
 begin
-  if (Before_ = 0) and (After_ = 0) then
+  Before_ := Batch.BeforeLength;
+  After_ := Batch.AfterLength;
+  if (Before_ = 0) and (After_ = 0) and (Batch.DeleteCount = 0) then
     Exit;
   Service := TTextService(GImeData);
   if not Supports(Service.Owner, ITextInput, TextInput) then
     Exit;
   Control := ImeControl;
   Document := ImeDocument(Control, Service);
+  if Batch.DeleteCount > 0 then
+  begin
+    First := TextPointToOffset(Document, Service.CaretPosition) + Batch.DeleteOffset;
+    if (First >= 0) and (First <= Length(Document)) and (Batch.DeleteCount <= Length(Document) - First) then
+      SelectAndDelete(First, Batch.DeleteCount);
+    Exit;
+  end;
   Bounds := TextInput.GetSelectionBounds;
   First := TextPointToOffset(Document, Bounds.TopLeft);
   Last := TextPointToOffset(Document, Bounds.BottomRight);
@@ -1893,16 +1925,108 @@ begin
   SelectAndDelete(First - BeforeCount, BeforeCount);
   if GImeData <> Pointer(Service) then
     Exit;
-  if Control is TCustomEdit then
+  SetImeSelection(Control, Service, First - BeforeCount, Last - First);
+end;
+
+procedure ApplyImeCommitSelection(const Batch: TWaylandTextBatch);
+var
+  Service: TTextService;
+  Control: TControl;
+  Document: string;
+  Bytes: UTF8String;
+  Caret, InsertStart, Cursor, Anchor, StartByte, EndByte: Integer;
+  CursorByte, AnchorByte: Int64;
+
+  function RelativePosition(Offset: Integer): Int64;
   begin
-    TCustomEdit(Control).SelStart := First - BeforeCount;
-    TCustomEdit(Control).SelLength := Last - First;
-  end
-  else if Control is TCustomMemo then
-  begin
-    TCustomMemo(Control).SelStart := First - BeforeCount;
-    TCustomMemo(Control).SelLength := Last - First;
+    // v1 treats zero as the end of the insertion and -1 as its beginning.
+    if Offset >= 0 then
+      Result := Int64(EndByte) + Offset
+    else
+      Result := Int64(StartByte) + 1 + Offset;
   end;
+
+begin
+  Service := TTextService(GImeData);
+  Control := ImeControl;
+  if not ((Control is TCustomEdit) or (Control is TCustomMemo)) then
+    Exit;
+  Document := ImeDocument(Control, Service);
+  Caret := TextPointToOffset(Document, Service.CaretPosition);
+  InsertStart := Caret - Length(Batch.Commit);
+  if (InsertStart < 0) or (Caret > Length(Document)) then
+    Exit;
+  Bytes := UTF8String(Document);
+  StartByte := Length(UTF8String(Copy(Document, 1, InsertStart)));
+  EndByte := Length(UTF8String(Copy(Document, 1, Caret)));
+  CursorByte := RelativePosition(Batch.CommitCursor);
+  AnchorByte := RelativePosition(Batch.CommitAnchor);
+  if (CursorByte < 0) or (AnchorByte < 0) or (CursorByte > Length(Bytes)) or (AnchorByte > Length(Bytes)) then
+    Exit;
+  try
+    Cursor := Utf8RangeToUtf16(Bytes, 0, CursorByte);
+    Anchor := Utf8RangeToUtf16(Bytes, 0, AnchorByte);
+  except
+    on E: EArgumentException do
+      Exit;
+  end;
+  SetImeSelection(Control, Service, Min(Cursor, Anchor), Abs(Cursor - Anchor));
+end;
+
+procedure SetImePreeditFormat(const Batch: TWaylandTextBatch; Service: TTextService);
+var
+  Bytes: UTF8String;
+  Attributes: TArray<TMarkedTextAttribute>;
+  Span: TWaylandPreeditSpan;
+  Attribute: TMarkedTextAttribute;
+  Cursor, Anchor, First, Last, I: Integer;
+
+  function CharacterOffset(Offset: Int64): Integer;
+  begin
+    Result := -2;
+    if (Offset < 0) or (Offset > Length(Bytes)) then
+      Exit;
+    if (Offset < Length(Bytes)) and (Byte(Bytes[Offset + 1]) and $C0 = $80) then
+      Exit;
+    Result := Utf8RangeToUtf16(Bytes, 0, Offset);
+  end;
+
+begin
+  Bytes := UTF8String(Batch.Preedit);
+  SetLength(Attributes, Length(Batch.Preedit));
+  for I := 0 to High(Attributes) do
+    Attributes[I] := TMarkedTextAttribute.Converted;
+  for Span in Batch.PreeditSpans do
+  begin
+    First := CharacterOffset(Span.Offset);
+    Last := CharacterOffset(Int64(Span.Offset) + Span.Length);
+    if (First < 0) or (Last <= First) then
+      Continue;
+    case Span.Style of
+      1:
+        Attribute := TMarkedTextAttribute.Input;               // none
+        2, 4:
+        Attribute := TMarkedTextAttribute.TargetConverted;  // active / highlight
+        6:
+        Attribute := TMarkedTextAttribute.TargetNotConverted; // selection
+        7:
+        Attribute := TMarkedTextAttribute.InputError;
+    else
+      Attribute := TMarkedTextAttribute.Converted;
+    end;
+    for I := First to Last - 1 do
+      Attributes[I] := Attribute;
+  end;
+  Cursor := CharacterOffset(Batch.CursorBegin);
+  Anchor := CharacterOffset(Batch.CursorEnd);
+  if (Cursor >= 0) and (Anchor >= 0) and (Cursor <> Anchor) then
+    for I := Min(Cursor, Anchor) to Max(Cursor, Anchor) - 1 do
+      Attributes[I] := TMarkedTextAttribute.TargetNotConverted;
+  if (Batch.CursorBegin = -1) and (Batch.CursorEnd = -1) then
+    Cursor := -1
+  else if Cursor < 0 then
+    Cursor := Length(Batch.Preedit);
+  SetFireLinuxPreeditFormat(Service, Cursor, Attributes);
 end;
 
 procedure ApplyImeBatch(const Batch: TWaylandTextBatch);
@@ -1916,13 +2040,13 @@ begin
   if (Data = nil) or (Window = nil) or not InputAllowed(Window) then
     Exit;
   try
-    // All text-input events are applied as a single done transaction.
+    // Apply the composition and text changes as one protocol transaction.
     Empty := #0;
     if GImeComposing and Assigned(GImeChanged) then
       GImeChanged(Data, @Empty);
     if (Data <> GImeData) or (Window <> GImeWindow) then
       Exit;
-    DeleteImeSurrounding(Batch.BeforeLength, Batch.AfterLength);
+    DeleteImeSurrounding(Batch);
     if (Data <> GImeData) or (Window <> GImeWindow) then
       Exit;
     if Batch.Commit <> '' then
@@ -1940,6 +2064,10 @@ begin
     end;
     if (Data <> GImeData) or (Window <> GImeWindow) then
       Exit;
+    if Batch.HasCommitSelection then
+      ApplyImeCommitSelection(Batch);
+    if (Data <> GImeData) or (Window <> GImeWindow) then
+      Exit;
     if Batch.Preedit <> '' then
     begin
       if not GImeComposing and Assigned(GImeStart) then
@@ -1949,6 +2077,7 @@ begin
       end;
       if (Data <> GImeData) or (Window <> GImeWindow) then
         Exit;
+      SetImePreeditFormat(Batch, TTextService(Data));
       if Assigned(GImeChanged) then
         GImeChanged(Data, PChar(Batch.Preedit));
     end
@@ -2059,10 +2188,7 @@ begin
   FMUX.Api.FmuxGetMousePos := WlGetMousePos; // partial: last position over an own window
   FMUX.Api.FmuxSetCursor := WlSetCursor;
 
-
-  FMUX.Api.FmuxClipboardHasText := WlClipboardHasText;
-  FMUX.Api.FmuxClipboardGetText := WlClipboardGetText;
-  FMUX.Api.FmuxClipboardSetText := WlClipboardSetText;
+  AssignClipboardApi(WlClipboardFormats, WlClipboardReadFormat, WlClipboardWriteFormats);
 
   ConfigureDialogHooks(DialogPump, DialogBeginModal, DialogEndModal);
 
@@ -2074,6 +2200,7 @@ begin
 end;
 
 initialization
+
 finalization
   GDragObject := Default(TDragObject);
   GDragWatch.Free;

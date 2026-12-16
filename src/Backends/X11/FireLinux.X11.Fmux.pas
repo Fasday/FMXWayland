@@ -1,6 +1,4 @@
-﻿{ FireLinux: native X11 fallback for Delphi FireMonkey.
-  Copyright (c) 2026 Fasday. MIT license, see LICENSE. }
-unit FireLinux.X11.Fmux;
+﻿unit FireLinux.X11.Fmux;
 
 interface
 
@@ -16,9 +14,19 @@ uses
   FMX.Graphics, FMX.Forms, FMX.Platform, FMX.Platform.Linux, FireLinux.X11.Xlib,
   FireLinux.Posix, FireLinux.RasterFrame, FireLinux.Cairo, FireLinux.Keys,
   FireLinux.Xkb, FireLinux.Log, FireLinux.Dialogs, FireLinux.SystemFont,
-  FireLinux.Frame, FireLinux.OpenGL;
+  FireLinux.Frame, FireLinux.OpenGL, FMX.Controls, FMX.Text,
+  FireLinux.X11.DragDrop, FireLinux.X11.InputMethod, FireLinux.Clipboard,
+  FireLinux.Ime;
 
 type
+  TXDragService = class(TInterfacedObject, IFMXDragDropService)
+    procedure BeginDragDrop(AForm: TCommonCustomForm; const Data: TDragObject; ABitmap: TBitmap);
+  end;
+
+  TXDragFormAccess = class(TCommonCustomForm);
+
+  PXDragObject = ^TDragObject;
+
   TXWindow = class
     ID: TXID;
     Parent: TXWindow;
@@ -116,10 +124,11 @@ var
   GWakeFd: Integer = -1;
   GWakeProc: TFmuxWakeMainThreadProc;
   GIdle: TFmuxIdleProc;
-  GClipboard, GReceived: string;
+  GClipboard: TClipboardItems;
   GSelectionDone, GSelectionBusy: Boolean;
   GSelectionIncr: Boolean;
-  GSelectionProperty: TXID;
+  GSelectionProperty, GSelectionTarget, GSelectionType: TXID;
+  GSelectionFormat, GSelectionLength: Integer;
   GReadWindow: TXID;
   GSelectionBytes: TBytes;
   GTransfers: TList<TXTransfer>;
@@ -135,6 +144,12 @@ var
   GLeftPressed: Boolean;
   GPressWindow: TXWindow;
   GPressPoint: TPointF;
+  GPressTime: TXID;
+  GDnd: TXDragDrop;
+  GDragServiceRegistered: Boolean;
+  GIme: TXInputMethod;
+  GImeSpotDirty: Boolean;
+  GImeRect: TRect;
   GFrameDrag: TXFrameDrag;
   GWMAtoms: TArray<TXID>;
   GWMAtomsLoaded: Boolean;
@@ -144,9 +159,15 @@ procedure EndFrameDrag(Notify: Boolean = True); forward;
 
 function HandleFrameDrag(const E: TXEvent): Boolean; forward;
 
+procedure ForwardImeKey(Window, Sym: TXID; Code, State: Cardinal); forward;
+
 procedure XDestroyWindowFmux(Wnd: Pointer); cdecl; forward;
 
 procedure Disconnect; forward;
+
+function XDropHandler(Window: TXID; const Drag: TDragObject; const Point: TPoint; Action: TFmuxDragAction): TFmuxDragOperation; forward;
+
+function XMousePos: TPointF; cdecl; forward;
 
 function Atom(const Name: UTF8String): TXID;
 begin
@@ -296,6 +317,16 @@ begin
     ((GModal.Last <> nil) and (ActivationWindow(W) = GModal.Last));
 end;
 
+procedure RefreshImeFocus;
+begin
+  if GIme = nil then
+    Exit;
+  if Alive(GFocus) and InputAllowed(GFocus) then
+    GIme.Focus(GFocus.ID)
+  else
+    GIme.Focus(0);
+end;
+
 procedure RefreshFocus;
 var
   Focus: TXID;
@@ -311,6 +342,7 @@ begin
   // Query only on focus changes, never in the mouse-motion/hit-testing path.
   XGetInputFocus(GDisplay, @Focus, @RevertTo);
   GFocus := FindWindow(Focus);
+  RefreshImeFocus;
   NewActive := ActivationWindow(GFocus);
   OldActive := GActive;
   if OldActive = NewActive then
@@ -340,7 +372,8 @@ end;
 
 procedure GrabPointer(W: TXWindow; Popup: Boolean);
 begin
-  if not Alive(W) or not W.Visible or not InputAllowed(W) then
+  if not Alive(W) or not W.Visible or not InputAllowed(W) or
+    ((GDnd <> nil) and GDnd.Dragging) then
     Exit;
   if XGrabPointer(GDisplay, W.ID, Ord(Popup), (1 shl 2) or (1 shl 3) or (1 shl 6),
     1, 1, 0, 0, 0) = 0 then
@@ -432,6 +465,8 @@ begin
     if (XGetGeometry(GDisplay, GRoot, @Root, @X, @Y, @GScreenWidth, @GScreenHeight, @Border, @Depth) = 0) or
       (GScreenWidth = 0) or (GScreenHeight = 0) then
       raise Exception.Create('FireLinux: cannot read X11 screen geometry');
+    GDnd := TXDragDrop.Create(GDisplay, GRoot, XDropHandler);
+    GIme := TXInputMethod.Create(GDisplay, ForwardImeKey);
     GWindows := TList<TXWindow>.Create;
     GModal := TList<TXWindow>.Create;
     GTimers := TDictionary<NativeInt, TXTimer>.Create;
@@ -674,32 +709,8 @@ begin
 end;
 
 function ReadProperty(W, Prop: TXID; out Typ: TXID; out Format: Integer): TBytes;
-var
-  Count, Left: TXID;
-  P: Pointer;
-  Size: NativeInt;
 begin
-  Result := nil;
-  P := nil;
-  Typ := 0;
-  Format := 0;
-  if XGetWindowProperty(GDisplay, W, Prop, 0, 4 * 1024 * 1024, 0, 0,
-    @Typ, @Format, @Count, @Left, @P) <> 0 then
-    Exit;
-  try
-    if (P = nil) or (Left <> 0) then
-      Exit;
-    if Format = 32 then
-      Size := Count * SizeOf(NativeUInt)
-    else
-      Size := NativeInt(Count) * (Format div 8);
-    SetLength(Result, Size);
-    if Size > 0 then
-      Move(P^, Result[0], Size);
-  finally
-    if P <> nil then
-      XFree(P);
-  end;
+  Result := ReadXProperty(GDisplay, W, Prop, Typ, Format);
 end;
 
 function WMHas(const Name: UTF8String): Boolean;
@@ -767,14 +778,34 @@ begin
     Result := R;
 end;
 
+procedure SendSelectionBytes(Requestor, Prop, Target: TXID; const Bytes: TBytes);
+var
+  Transfer: TXTransfer;
+  Size: NativeUInt;
+begin
+  if Length(Bytes) <= 65536 then
+    XChangeProperty(GDisplay, Requestor, Prop, Target, 8, 0, Pointer(Bytes), Length(Bytes))
+  else
+  begin
+    Transfer.Requestor := Requestor;
+    Transfer.Prop := Prop;
+    Transfer.Target := Target;
+    Transfer.Text := Bytes;
+    Transfer.Offset := 0;
+    Transfer.Deadline := MonotonicMs + 5000;
+    GTransfers.Add(Transfer);
+    AddXEventMask(GDisplay, Requestor, 1 shl 22);
+    Size := Length(Bytes);
+    XChangeProperty(GDisplay, Requestor, Prop, Atom('INCR'), 32, 0, @Size, 1);
+  end;
+end;
+
 procedure SelectionRequest(const Request: TXSelectionRequest);
 var
   E: TXEvent;
   Prop: TXID;
-  Targets: array[0..2] of TXID;
-  Text: TBytes;
-  Transfer: TXTransfer;
-  Size: NativeUInt;
+  Targets: TArray<TXID>;
+  Bytes: TBytes;
   I: Integer;
 begin
   WlLog(TWlLogLevel.Debug, 'X11 selection request: selection %d target %d property %d',
@@ -793,42 +824,29 @@ begin
   begin
     if Request.Target = Atom('TARGETS') then
     begin
+      SetLength(Targets, Length(GClipboard) + 1);
       Targets[0] := Atom('TARGETS');
-      Targets[1] := Atom('UTF8_STRING');
-      Targets[2] := 31; // XA_STRING
-      XChangeProperty(GDisplay, Request.Requestor, Prop, 4, 32, 0, @Targets[0], Length(Targets));
+      for I := 0 to High(GClipboard) do
+        Targets[I + 1] := Atom(UTF8String(GClipboard[I].Mime));
+      XChangeProperty(GDisplay, Request.Requestor, Prop, 4, 32, 0, Pointer(Targets), Length(Targets));
       E.Selection.Prop := Prop;
     end
-    else if (Request.Target = Atom('UTF8_STRING')) or (Request.Target = 31) then
-    begin
-      if Request.Target = 31 then
-      begin
-        SetLength(Text, Length(GClipboard));
-        for I := 1 to Length(GClipboard) do
-          if Ord(GClipboard[I]) <= 255 then
-            Text[I - 1] := Ord(GClipboard[I])
-          else
-            Text[I - 1] := Ord('?');
-      end
-      else
-        Text := TEncoding.UTF8.GetBytes(GClipboard);
-      if Length(Text) <= 65536 then
-        XChangeProperty(GDisplay, Request.Requestor, Prop, Request.Target, 8, 0, Pointer(Text), Length(Text))
-      else
-      begin
-        Transfer.Requestor := Request.Requestor;
-        Transfer.Prop := Prop;
-        Transfer.Target := Request.Target;
-        Transfer.Text := Text;
-        Transfer.Offset := 0;
-        Transfer.Deadline := MonotonicMs + 5000;
-        GTransfers.Add(Transfer);
-        XSelectInput(GDisplay, Request.Requestor, 1 shl 22);
-        Size := Length(Text);
-        XChangeProperty(GDisplay, Request.Requestor, Prop, Atom('INCR'), 32, 0, @Size, 1);
-      end;
-      E.Selection.Prop := Prop;
-    end;
+    else
+      for I := 0 to High(GClipboard) do
+        if Request.Target = Atom(UTF8String(GClipboard[I].Mime)) then
+        begin
+          SendSelectionBytes(Request.Requestor, Prop, Request.Target, GClipboard[I].Bytes);
+          E.Selection.Prop := Prop;
+          Break;
+        end;
+  end
+  else if GDnd.SelectionData(Request, Targets, Bytes) then
+  begin
+    if Length(Targets) > 0 then
+      XChangeProperty(GDisplay, Request.Requestor, Prop, 4, 32, 0, Pointer(Targets), Length(Targets))
+    else
+      SendSelectionBytes(Request.Requestor, Prop, Request.Target, Bytes);
+    E.Selection.Prop := Prop;
   end;
   XSendEvent(GDisplay, Request.Requestor, 0, 0, @E);
 end;
@@ -863,24 +881,210 @@ begin
   begin
     Bytes := ReadProperty(GReadWindow, E.Atom, Typ, Format);
     XDeleteProperty(GDisplay, GReadWindow, E.Atom);
-    if (Format <> 8) or (Length(GSelectionBytes) + Length(Bytes) > 16 * 1024 * 1024) then
+    if (Typ = 0) or not (Format in [8, 32]) or
+      ((GSelectionType <> 0) and ((Typ <> GSelectionType) or (Format <> GSelectionFormat))) or
+      (GSelectionLength + Length(Bytes) > ClipboardMaxBytes) then
     begin
+      GSelectionType := 0;
       GSelectionDone := True;
       GSelectionIncr := False;
       Exit;
     end;
+    GSelectionType := Typ;
+    GSelectionFormat := Format;
     if Length(Bytes) = 0 then
     begin
-      GReceived := TEncoding.UTF8.GetString(GSelectionBytes);
+      SetLength(GSelectionBytes, GSelectionLength);
       GSelectionDone := True;
       GSelectionIncr := False;
     end
     else
-      GSelectionBytes := GSelectionBytes + Bytes;
+    begin
+      if GSelectionLength + Length(Bytes) > Length(GSelectionBytes) then
+        SetLength(GSelectionBytes, Min(ClipboardMaxBytes,
+            Max(GSelectionLength + Length(Bytes), Length(GSelectionBytes) * 2)));
+      Move(Bytes[0], GSelectionBytes[GSelectionLength], Length(Bytes));
+      Inc(GSelectionLength, Length(Bytes));
+    end;
   end;
 end;
 
-procedure Dispatch(var E: TXEvent);
+function XDropHandler(Window: TXID; const Drag: TDragObject; const Point: TPoint; Action: TFmuxDragAction): TFmuxDragOperation;
+var
+  W: TXWindow;
+  Form: TCommonCustomForm;
+  ScreenPoint: TPointF;
+  Operation: TDragOperation;
+begin
+  Result := TFmuxDragOperation.None;
+  W := FindWindow(Window);
+  if (W = nil) or (W.CreateInfo.Data = nil) or not Assigned(W.CreateInfo.Drag) then
+    Exit;
+  Form := TCommonCustomForm(W.CreateInfo.Data);
+  try
+    if Action = TFmuxDragAction.Cancel then
+    begin
+      Form.DragLeave;
+      Exit;
+    end;
+    if not W.Visible or not InputAllowed(W) then
+      Exit;
+    ScreenPoint := PointF(Point.X, Point.Y);
+    Operation := TDragOperation.None;
+    Form.DragOver(Drag, ScreenPoint, Operation);
+    if not SameWindow(W, Window) then
+      Exit;
+    if (Action = TFmuxDragAction.Drop) and (Operation <> TDragOperation.None) then
+      Form.DragDrop(Drag, ScreenPoint);
+    Result := TFmuxDragOperation(Operation);
+  except
+    Application.HandleException(nil);
+  end;
+end;
+
+procedure XBeginDragDrop(Wnd, Data, Bitmap: Pointer); cdecl;
+var
+  W: TXWindow;
+  Payload: TDragObject;
+  ID: TXID;
+begin
+  W := Wnd;
+  if not Alive(W) or not InputAllowed(W) or not GLeftPressed or (GPressWindow <> W) then
+    Exit;
+  ID := W.ID;
+  if GDnd.Dragging then
+    Exit;
+  GDnd.Cancel;
+  if not SameWindow(W, ID) or not GLeftPressed then
+    Exit;
+  Payload := Default(TDragObject);
+  if Data <> nil then // The registered FMX service supplies a TDragObject for this synchronous call.
+    Payload := PXDragObject(Data)^;
+  try
+    if GDnd.BeginDrag(W.ID, GPressTime, XMousePos.Round, Payload) then
+      Exit;
+  except
+    Application.HandleException(nil);
+  end;
+  RestorePopupGrab;
+end;
+
+procedure TXDragService.BeginDragDrop(AForm: TCommonCustomForm; const Data: TDragObject; ABitmap: TBitmap);
+var
+  Payload: TDragObject;
+  Wnd: Pointer;
+begin
+  if (AForm = nil) or not (AForm.Handle is TLinuxWindowHandle) then
+    Exit;
+  Wnd := TLinuxWindowHandle(AForm.Handle).Window;
+  if not Alive(TXWindow(Wnd)) or not GLeftPressed or (GPressWindow <> Wnd) then
+    Exit;
+  Payload := Data;
+  if Payload.Data.IsEmpty and (Payload.Source is TFmxObject) then
+    Payload.Data := TFmxObject(Payload.Source).Data;
+  TXDragFormAccess(AForm).SetCaptured(nil);
+  XBeginDragDrop(Wnd, @Payload, nil);
+end;
+
+function ImeInput(W: TXWindow; out Control: TControl; out TextInput: ITextInput): Boolean;
+var
+  Focused: IControl;
+begin
+  Control := nil;
+  TextInput := nil;
+  if not Alive(W) or (W.CreateInfo.Data = nil) then
+    Exit(False);
+  Focused := TCommonCustomForm(W.CreateInfo.Data).Focused;
+  if (Focused <> nil) and (Focused.GetObject is TControl) then
+    Control := TControl(Focused.GetObject);
+  Result := (Control <> nil) and Supports(Control, ITextInput, TextInput);
+end;
+
+procedure RefreshImeSpot;
+var
+  W: TXWindow;
+  TextInput: ITextInput;
+  Control, Parent: TControl;
+  CaretOwner: ICaret;
+  Flasher: IControl;
+  Caret: TCustomCaret;
+  Spot: TPointF;
+begin
+  if not GImeSpotDirty then
+    Exit;
+  GImeSpotDirty := False;
+  W := FindWindow(GIme.Window);
+  if not ImeInput(W, Control, TextInput) then
+    Exit;
+  Spot := TextInput.GetTargetClausePointF;
+  if Supports(Control, ICaret, CaretOwner) then
+  begin
+    Caret := CaretOwner.GetObject;
+    if (Caret <> nil) and Supports(Caret.Flasher, IControl, Flasher) then
+    begin
+      Parent := TControl(Flasher.GetObject).ParentControl;
+      if Parent = nil then
+        Parent := Control;
+      Spot := Parent.LocalToAbsolute(Caret.Pos);
+      Spot.Y := Spot.Y + Caret.Size.Height;
+    end;
+  end;
+  if Spot.IsZero then
+    Spot := PointF(GImeRect.Left, GImeRect.Bottom);
+  GIme.SetSpot(Spot.Round);
+end;
+
+procedure ApplyImeFormat(Data: Pointer; Cursor: Integer; const Attributes: TArray<TMarkedTextAttribute>);
+begin
+  SetFireLinuxPreeditFormat(TTextService(Data), Cursor, Attributes);
+end;
+
+procedure XImeEnterControl(Wnd: Pointer; StartProc, ChangedProc, CommitProc: TFmuxImeCommitProc; Rect: TRect; Data: Pointer); cdecl;
+var
+  W: TXWindow;
+  Control: TControl;
+  TextInput: ITextInput;
+  Keyboard: IVirtualKeyboardControl;
+  ReadOnlyControl: IReadOnly;
+  Service: TTextService;
+  FormatProc: TXImeFormatProc;
+begin
+  W := Wnd;
+  if not Alive(W) or (Data = nil) then
+    Exit;
+  GIme.Leave(GIme.Window);
+  FormatProc := nil;
+  if ImeInput(W, Control, TextInput) then
+  begin
+    Service := TextInput.GetTextService;
+    if ((Service <> nil) and (Service.ImeMode = TImeMode.imDisable)) or
+      (Supports(Control, IVirtualKeyboardControl, Keyboard) and Keyboard.IsPassword) or
+      (Supports(Control, IReadOnly, ReadOnlyControl) and ReadOnlyControl.ReadOnly) then
+      Exit;
+    if Pointer(Service) = Data then
+      FormatProc := ApplyImeFormat;
+  end;
+  GImeRect := Rect;
+  GIme.Enter(W.ID, StartProc, ChangedProc, CommitProc, Data, Point(Rect.Left, Rect.Bottom), FormatProc);
+  GImeSpotDirty := True;
+  RefreshImeSpot;
+  RefreshImeFocus;
+end;
+
+procedure XImeExitControl(Wnd: Pointer); cdecl;
+begin
+  if Alive(TXWindow(Wnd)) then
+    GIme.Leave(TXWindow(Wnd).ID);
+end;
+
+procedure XImeSetCaretPos(Value: TPoint); cdecl;
+begin
+  // Value is a text coordinate. FMX updates the caret before the next event-loop cycle.
+  if (GIme <> nil) and (GIme.Window <> 0) then
+    GImeSpotDirty := True;
+end;
+
+procedure Dispatch(var E: TXEvent; ForwardedSym: TXID = 0);
 var
   WindowID: TXID;
   W, Changed: TXWindow;
@@ -889,7 +1093,7 @@ var
   Child, Sym, Typ: TXID;
   X, Y, State, N, Format, Modifier: Integer;
   NewState: TFmuxWindowState;
-  MaximizedH, MaximizedV, Hidden: Boolean;
+  MaximizedH, MaximizedV, Hidden, ImeCommit, ImeLookup: Boolean;
   StateAtom: TXID;
   Kind: TFmuxMotionKind;
   Buffer: array[0..127] of AnsiChar;
@@ -900,6 +1104,8 @@ var
   Bytes: TBytes;
   PointerPos: TPointF;
 begin
+  if ((E.Any.Kind <> 33) or (FindWindow(E.Any.Window) <> nil)) and GDnd.HandleEvent(E) then
+    Exit;
   case E.Any.Kind of
     21:
       for Changed in GWindows.ToArray do
@@ -928,6 +1134,13 @@ begin
         if (E.Any.Window = GRoot) and (E.Prop.Atom = Atom('_NET_SUPPORTED')) then
           GWMAtomsLoaded := False;
       end;
+    29: // SelectionClear
+      begin
+        if (E.Any.Window = GSelectionWindow) and (E.Selection.Selection = Atom('CLIPBOARD')) and
+          (XGetSelectionOwner(GDisplay, Atom('CLIPBOARD')) <> GSelectionWindow) then
+          GClipboard := nil;
+        Exit;
+      end;
     30:
       begin
         SelectionRequest(E.Request);
@@ -936,20 +1149,27 @@ begin
     31:
       begin
         if GSelectionBusy and (E.Selection.Header.Window = GReadWindow) and
-          (E.Selection.Selection = Atom('CLIPBOARD')) and
+          (E.Selection.Selection = Atom('CLIPBOARD')) and (E.Selection.Target = GSelectionTarget) and
           ((E.Selection.Prop = 0) or (E.Selection.Prop = GSelectionProperty)) then
         begin
           GSelectionDone := True;
-          GReceived := '';
           if E.Selection.Prop <> 0 then
           begin
             Bytes := ReadProperty(GReadWindow, E.Selection.Prop, Typ, Format);
-            if (Format = 8) and (Typ = Atom('UTF8_STRING')) then
-              GReceived := TEncoding.UTF8.GetString(Bytes);
             if Typ = Atom('INCR') then
             begin
-              GSelectionDone := False;
-              GSelectionIncr := True;
+              if (Format = 32) and (Length(Bytes) = SizeOf(TXID)) and
+                (PNativeUInt(Bytes)^ <= ClipboardMaxBytes) then
+              begin
+                GSelectionDone := False;
+                GSelectionIncr := True;
+              end;
+            end
+            else if (Length(Bytes) <= ClipboardMaxBytes) and (Format in [8, 32]) then
+            begin
+              GSelectionType := Typ;
+              GSelectionFormat := Format;
+              GSelectionBytes := Bytes;
             end;
             XDeleteProperty(GDisplay, GReadWindow, E.Selection.Prop);
           end;
@@ -986,6 +1206,7 @@ begin
     GLeftPressed := True;
     GPressWindow := W;
     GPressPoint := PointF(E.Key.RootX, E.Key.RootY);
+    GPressTime := E.Key.Time;
   end;
   if (E.Any.Kind = 5) and (E.Key.KeyCode = 1) then
     GLeftPressed := False;
@@ -994,7 +1215,7 @@ begin
     GLeftPressed := False;
     EndFrameDrag;
   end;
-  if HandleFrameDrag(E) then
+  if GDnd.HandlePointer(E) or HandleFrameDrag(E) then
     Exit;
   if not SameWindow(W, WindowID) then
     Exit;
@@ -1097,6 +1318,8 @@ begin
         begin
           W.Bounds := R;
           W.Dirty := True;
+          if WindowID = GIme.Window then
+            GImeSpotDirty := True;
           if Assigned(Info.BoundsChanged) then
             Info.BoundsChanged(Info.Data, R);
         end;
@@ -1128,11 +1351,31 @@ begin
     2, 3:
       if InputAllowed(W) and Assigned(Info.Key) then
       begin
-        Sym := 0;
-        XLookupString(@E.Key, @Buffer[0], Length(Buffer), @Sym, nil);
-        Key := KeyToVirtualKey(Sym, E.Key.KeyCode - 8);
+        Sym := ForwardedSym;
+        if ForwardedSym = 0 then
+        begin
+          if E.Key.KeyCode <> 0 then
+            XLookupString(@E.Key, @Buffer[0], Length(Buffer), @Sym, nil);
+          if GIme.HandleIBusKey(E.Key, Sym) then
+          begin
+            GImeSpotDirty := True;
+            Exit;
+          end;
+        end;
         Text := '';
-        if E.Any.Kind = 2 then
+        ImeLookup := (ForwardedSym = 0) and (E.Any.Kind = 2) and (GIme.Window = WindowID) and
+          GIme.Lookup(E, Sym, Text, ImeCommit);
+        if not SameWindow(W, WindowID) then
+          Exit;
+        if ImeLookup and ImeCommit then
+        begin
+          GIme.CommitText(Text);
+          Exit;
+        end;
+        if (E.Key.KeyCode = 0) or (ImeLookup and (Sym = 0)) then
+          Exit;
+        Key := KeyToVirtualKey(Sym, E.Key.KeyCode - 8);
+        if (E.Any.Kind = 2) and not ImeLookup then
         begin
           Codepoint := 0;
           if Assigned(xkb_keysym_to_utf32) then
@@ -1165,9 +1408,9 @@ begin
               Text := Char(Codepoint)
             else
               Text := Char($D800 + ((Codepoint - $10000) shr 10)) + Char($DC00 + ((Codepoint - $10000) and $3FF));
-          if (E.Key.State and (4 or 8)) <> 0 then
-            Text := '';
         end;
+        if (Text <> '') and ((Text[1] < #32) or (Text[1] = #127) or (E.Key.State and (4 or 8) <> 0)) then
+          Text := '';
         State := Modifiers(E.Key.State);
         Modifier := 0;
         case Key of
@@ -1256,9 +1499,25 @@ begin
   end;
 end;
 
+procedure ForwardImeKey(Window, Sym: TXID; Code, State: Cardinal);
+var
+  E: TXEvent;
+begin
+  if Sym = 0 then
+    Exit;
+  E := Default(TXEvent);
+  E.Any.Kind := 2;
+  if State and (Cardinal(1) shl 30) <> 0 then
+    E.Any.Kind := 3;
+  E.Any.Window := Window;
+  E.Key.KeyCode := Code + 8;
+  E.Key.State := State and $FF;
+  Dispatch(E, Sym);
+end;
+
 function ProcessEvents(Timeout: Integer): Boolean;
 var
-  Fds: array[0..1] of TPollFd;
+  Fds: array[0..2] of TPollFd;
   E: TXEvent;
   Value: UInt64;
   Proc: TFmuxWakeMainThreadProc;
@@ -1277,7 +1536,7 @@ begin
   for W in GWindows do
     if W.Visible and W.Dirty then
       Timeout := 0;
-  if XPending(GDisplay) > 0 then
+  if (XPending(GDisplay) > 0) or GIme.IBusPending then
     Timeout := 0;
   Fds[0].fd := XConnectionNumber(GDisplay);
   Fds[0].events := POLLIN;
@@ -1285,6 +1544,9 @@ begin
   Fds[1].fd := GWakeFd;
   Fds[1].events := POLLIN;
   Fds[1].revents := 0;
+  Fds[2].fd := GIme.IBusFd;
+  Fds[2].events := POLLIN;
+  Fds[2].revents := 0;
   XFlush(GDisplay);
   poll(@Fds[0], Length(Fds), Timeout);
   if Fds[0].revents and (POLLERR or POLLHUP or POLLNVAL) <> 0 then
@@ -1307,13 +1569,26 @@ begin
       RefreshOrigins;
       RefreshFocus;
     end;
-    Dispatch(E);
+    if (E.Any.Kind = 2) and GDnd.HandlePointer(E) then
+    begin
+      GLeftPressed := False;
+      GPressWindow := nil;
+    end
+    else if not GIme.Filter(E) then
+      Dispatch(E);
     Dec(Budget);
     Result := True;
   end;
   RefreshOrigins;
   RefreshFocus;
+  if (GIme.IBusPending or (Fds[2].revents <> 0)) and GIme.PumpIBus then
+  begin
+    GImeSpotDirty := True;
+    Result := True;
+  end;
+  RefreshImeSpot;
   Now := MonotonicMs;
+  GDnd.Tick(Now);
   for I := GTransfers.Count - 1 downto 0 do
     if GTransfers[I].Deadline <= Now then
       GTransfers.Delete(I);
@@ -1421,6 +1696,113 @@ begin
     PAnsiChar(Text), Length(Text));
 end;
 
+function IconPixel(Color: TAlphaColor): TXID;
+var
+  Alpha: Cardinal;
+  Channels: TAlphaColorRec;
+begin
+  Channels := TAlphaColorRec(Color);
+  Alpha := Channels.A;
+  if Alpha = 0 then
+    Exit(0);
+  if Alpha = 255 then
+    Exit(Color);
+  Channels.R := Min(255, (Cardinal(Channels.R) * 255 + Alpha div 2) div Alpha);
+  Channels.G := Min(255, (Cardinal(Channels.G) * 255 + Alpha div 2) div Alpha);
+  Channels.B := Min(255, (Cardinal(Channels.B) * 255 + Alpha div 2) div Alpha);
+  Result := TAlphaColor(Channels);
+end;
+
+procedure XSetWindowIcon(Wnd, Data: Pointer; Size: Integer); cdecl;
+const
+  MaxIconSize = 256;
+var
+  W: TXWindow;
+  ID, Prop: TXID;
+  Stream: TMemoryStream;
+  Source, Scaled, Bitmap: TBitmap;
+  Map: TBitmapData;
+  Pixels: TArray<TXID>;
+  Scale: Single;
+  X, Y, Width, Height, Offset, Count, Mode, MaxCount: Integer;
+begin
+  W := Wnd;
+  if not Alive(W) then
+    Exit;
+  ID := W.ID;
+  Prop := Atom('_NET_WM_ICON');
+  if (Data = nil) or (Size <= 0) then
+  begin
+    XDeleteProperty(GDisplay, ID, Prop);
+    Exit;
+  end;
+  Stream := TMemoryStream.Create;
+  Source := nil;
+  Scaled := nil;
+  try
+    try
+      Source := TBitmap.Create;
+      Stream.WriteBuffer(Data^, Size);
+      Stream.Position := 0;
+      Source.LoadFromStream(Stream);
+      if Source.IsEmpty then
+        Exit;
+      Bitmap := Source;
+      Width := Source.Width;
+      Height := Source.Height;
+      if Max(Width, Height) > MaxIconSize then
+      begin
+        Scale := MaxIconSize / Max(Width, Height);
+        Width := Max(1, Round(Width * Scale));
+        Height := Max(1, Round(Height * Scale));
+        Scaled := TBitmap.Create(Width, Height);
+        Scaled.Clear(0);
+        if not Scaled.Canvas.BeginScene then
+          Exit;
+        try
+          Scaled.Canvas.DrawBitmap(Source, RectF(0, 0, Source.Width, Source.Height),
+            RectF(0, 0, Width, Height), 1);
+        finally
+          Scaled.Canvas.EndScene;
+        end;
+        Bitmap := Scaled;
+      end;
+      if not Bitmap.Map(TMapAccess.Read, Map) then
+        Exit;
+      try
+        // Xlib format 32 consumes native longs, and EWMH expects straight ARGB pixels.
+        SetLength(Pixels, 2 + Width * Height);
+        Pixels[0] := Width;
+        Pixels[1] := Height;
+        for Y := 0 to Height - 1 do
+          for X := 0 to Width - 1 do
+            Pixels[2 + Y * Width + X] := IconPixel(Map.GetPixel(X, Y));
+      finally
+        Bitmap.Unmap(Map);
+      end;
+      if not SameWindow(W, ID) then
+        Exit;
+      Offset := 0;
+      Mode := 0; // PropModeReplace
+      MaxCount := Max(1, XMaxRequestSize(GDisplay) - 6);
+      while Offset < Length(Pixels) do
+      begin
+        Count := Min(Length(Pixels) - Offset, MaxCount);
+        XChangeProperty(GDisplay, ID, Prop, 6, 32, Mode, @Pixels[Offset], Count); // XA_CARDINAL
+        Inc(Offset, Count);
+        Mode := 2; // PropModeAppend
+      end;
+    except
+      on E: Exception do
+        WlLogOnce('x11-window-icon', 'cannot decode window icon: ' + E.Message);
+    end;
+  finally
+    Scaled.Free;
+    Source.Free;
+    Stream.Free;
+  end;
+end;
+
 function XCreateWindow(var Info: TFmuxCreateStruct): Pointer; cdecl;
 var
   W: TXWindow;
@@ -1432,6 +1814,13 @@ var
   AlphaVisual: Pointer;
 begin
   Connect;
+  // TPlatformLinux registers its default service after FmuxInit.
+  if not GDragServiceRegistered then
+  begin
+    TPlatformServices.Current.RemovePlatformService(IFMXDragDropService);
+    TPlatformServices.Current.AddPlatformService(IFMXDragDropService, TXDragService.Create);
+    GDragServiceRegistered := True;
+  end;
   W := TXWindow.Create;
   try
     W.CreateInfo := Info;
@@ -1503,6 +1892,8 @@ begin
     if GCursor <> 0 then
       XDefineCursor(GDisplay, W.ID, GCursor);
     GWindows.Add(W);
+    if not Info.Popup and Assigned(Info.Drag) then
+      GDnd.Advertise(W.ID);
     XSetTitle(W, Info.Title);
     Result := W;
   except
@@ -1523,6 +1914,8 @@ begin
   if not Alive(W) then
     Exit;
   GWindows.Remove(W); // detach before releasing listener interfaces, which can call platform services
+  GDnd.WindowGone(W.ID);
+  GIme.Leave(W.ID);
   HideOwnedPopups(W);
   if GMain = W then
     GMain := nil;
@@ -1822,6 +2215,7 @@ begin
   UngrabPointer;
   Level := GModal.Count;
   GModal.Add(W);
+  RefreshImeFocus;
   try
     while not GQuit and SameWindow(W, WindowID) do
     begin
@@ -1837,6 +2231,7 @@ begin
   finally
     UngrabPointer(W);
     GModal.Delete(Level);
+    RefreshImeFocus;
     RestorePopupGrab;
   end;
 end;
@@ -1935,45 +2330,48 @@ begin
   GCursorShape := Shape;
 end;
 
-procedure XClipboardSetText(Text: PChar); cdecl;
+procedure XClipboardWriteFormats(const Items: TClipboardItems);
 begin
   Connect;
-  GClipboard := string(Text);
-  WlLog(TWlLogLevel.Debug, 'X11 clipboard: %d characters', [Length(GClipboard)]);
+  GClipboard := Items;
   XSetSelectionOwner(GDisplay, Atom('CLIPBOARD'), GSelectionWindow, 0);
   XFlush(GDisplay);
 end;
 
-function XClipboardHasText: Boolean; cdecl;
-begin
-  Connect;
-  Result := XGetSelectionOwner(GDisplay, Atom('CLIPBOARD')) <> 0;
-end;
-
-function XClipboardGetText: PChar; cdecl;
+function ReadClipboardSelection(Target: TXID; out Bytes: TBytes; out Typ: TXID; out Format: Integer): Boolean;
 var
   Deadline: Int64;
 begin
-  Connect;
-  if XGetSelectionOwner(GDisplay, Atom('CLIPBOARD')) = GSelectionWindow then
-    Exit(PChar(GClipboard));
-  if GSelectionBusy then
-    Exit(nil);
+  Result := False;
+  Bytes := nil;
+  Typ := 0;
+  Format := 0;
+  if GSelectionBusy or (XGetSelectionOwner(GDisplay, Atom('CLIPBOARD')) = 0) then
+    Exit;
   GSelectionBusy := True;
   try
-    GReceived := '';
     GSelectionDone := False;
     GSelectionIncr := False;
+    GSelectionType := 0;
+    GSelectionFormat := 0;
+    GSelectionLength := 0;
     GSelectionBytes := nil;
-    // A fresh requestor isolates late replies after a timeout without leaking an atom for every paste.
+    // A fresh requestor isolates late replies after a timeout.
     GReadWindow := XCreateSimpleWindow(GDisplay, GRoot, 0, 0, 1, 1, 0, 0, 0);
     XSelectInput(GDisplay, GReadWindow, 1 shl 22);
     GSelectionProperty := Atom('_FMX_SELECTION');
-    XConvertSelection(GDisplay, Atom('CLIPBOARD'), Atom('UTF8_STRING'), GSelectionProperty, GReadWindow, 0);
+    GSelectionTarget := Target;
+    XConvertSelection(GDisplay, Atom('CLIPBOARD'), Target, GSelectionProperty, GReadWindow, 0);
     Deadline := MonotonicMs + 5000;
     while not GSelectionDone and not GQuit and (MonotonicMs < Deadline) do
       ProcessEvents(10);
-    Result := PChar(GReceived);
+    Result := GSelectionDone and (GSelectionType <> 0);
+    if Result then
+    begin
+      Bytes := GSelectionBytes;
+      Typ := GSelectionType;
+      Format := GSelectionFormat;
+    end;
   finally
     GSelectionBusy := False;
     GSelectionIncr := False;
@@ -1981,6 +2379,71 @@ begin
     XDestroyWindow(GDisplay, GReadWindow);
     GReadWindow := 0;
   end;
+end;
+
+function XClipboardFormats(const Candidates: array of string): TArray<string>;
+var
+  Mime: string;
+  Count: Integer;
+  Buffer: TBytes;
+  Targets: TArray<TXID>;
+  Typ, Owner, Target, Wanted: TXID;
+  Format: Integer;
+begin
+  Connect;
+  Result := nil;
+  Owner := XGetSelectionOwner(GDisplay, Atom('CLIPBOARD'));
+  if Owner = 0 then
+    Exit;
+  Count := 0;
+  SetLength(Result, Length(Candidates));
+  if Owner = GSelectionWindow then
+  begin
+    for Mime in Candidates do
+      if FindClipboardItem(GClipboard, Mime) >= 0 then
+      begin
+        Result[Count] := Mime;
+        Inc(Count);
+      end;
+  end
+  else if ReadClipboardSelection(Atom('TARGETS'), Buffer, Typ, Format) and (Typ = 4) and (Format = 32) then
+  begin
+    SetLength(Targets, Length(Buffer) div SizeOf(TXID));
+    if Length(Targets) > 0 then
+      Move(Buffer[0], Targets[0], Length(Targets) * SizeOf(TXID));
+    for Mime in Candidates do
+    begin
+      Wanted := Atom(UTF8String(Mime));
+      for Target in Targets do
+        if Target = Wanted then
+        begin
+          Result[Count] := Mime;
+          Inc(Count);
+          Break;
+        end;
+    end;
+  end;
+  SetLength(Result, Count);
+end;
+
+function XClipboardReadFormat(const Mime: string; out Bytes: TBytes): Boolean;
+var
+  Index, Format: Integer;
+  Typ: TXID;
+begin
+  Connect;
+  Bytes := nil;
+  if XGetSelectionOwner(GDisplay, Atom('CLIPBOARD')) = GSelectionWindow then
+  begin
+    Index := FindClipboardItem(GClipboard, Mime);
+    if Index < 0 then
+      Exit(False);
+    Bytes := GClipboard[Index].Bytes;
+    Exit(True);
+  end;
+  Result := ReadClipboardSelection(Atom(UTF8String(Mime)), Bytes, Typ, Format) and (Format = 8);
+  if not Result then
+    Bytes := nil;
 end;
 
 function DialogPump(const Fd, Timeout: Integer): Boolean;
@@ -2017,13 +2480,16 @@ begin
   Result := '';
   if Alive(W) then
     Result := 'x11:' + IntToHex(W.ID, 1);
+  GDnd.Cancel;
   GModal.Add(nil);
+  RefreshImeFocus;
 end;
 
 procedure DialogEndModal;
 begin
   if (GModal <> nil) and (GModal.Count > 0) then
     GModal.Delete(GModal.Count - 1);
+  RefreshImeFocus;
   if GWindows <> nil then
     RestorePopupGrab;
 end;
@@ -2357,6 +2823,7 @@ begin
   FMUX.Api.FmuxShowWindow := XShowWindow;
   FMUX.Api.FmuxSetWindowState := XSetWindowState;
   FMUX.Api.FmuxSetWindowTitle := XSetTitle;
+  FMUX.Api.FmuxSetWindowIcon := XSetWindowIcon;
   FMUX.Api.FmuxActivateWindow := XActivateWindow;
   FMUX.Api.FmuxWindowBringToFront := XActivateWindow;
   FMUX.Api.FmuxWindowSendToBack := XSendToBack;
@@ -2383,9 +2850,11 @@ begin
   FMUX.Api.FmuxGetDisplayFromPoint := XDisplayFromPoint;
   FMUX.Api.FmuxGetMousePos := XMousePos;
   FMUX.Api.FmuxSetCursor := XSetCursor;
-  FMUX.Api.FmuxClipboardHasText := XClipboardHasText;
-  FMUX.Api.FmuxClipboardGetText := XClipboardGetText;
-  FMUX.Api.FmuxClipboardSetText := XClipboardSetText;
+  AssignClipboardApi(XClipboardFormats, XClipboardReadFormat, XClipboardWriteFormats);
+  FMUX.Api.FmuxBeginDragDrop := XBeginDragDrop;
+  FMUX.Api.FmuxImeEnterControl := XImeEnterControl;
+  FMUX.Api.FmuxImeExitControl := XImeExitControl;
+  FMUX.Api.FmuxImeSetCaretPos := XImeSetCaretPos;
   ConfigureDialogHooks(DialogPump, DialogBeginModal, DialogEndModal);
   ConfigureOpenGL(TEglPlatform.X11, nil);
 end;
@@ -2407,6 +2876,8 @@ begin
     xkb_context_unref(GContext);
   if GCursor <> 0 then
     XFreeCursor(GDisplay, GCursor);
+  FreeAndNil(GDnd);
+  FreeAndNil(GIme);
   XCloseDisplay(GDisplay);
   XSetErrorHandler(GPreviousErrorHandler);
   GDisplay := nil;
@@ -2415,6 +2886,7 @@ begin
   GContext := nil;
   GCursor := 0;
   GSelectionWindow := 0;
+  GClipboard := nil;
   GWMAtoms := nil;
   GWMAtomsLoaded := False;
   CloseFd(GWakeFd);

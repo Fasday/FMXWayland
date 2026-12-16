@@ -1,7 +1,4 @@
-﻿{ FireLinux: native Wayland platform for Delphi FireMonkey on Linux.
-  Copyright (c) 2026 Fasday. MIT license, see LICENSE. }
-
-/// <summary>FMX's IFMXSystemFontService on Linux: the default family and size of TFont. Without it FMX falls back to
+﻿/// <summary>FMX's IFMXSystemFontService on Linux: the default family and size of TFont. Without it FMX falls back to
 /// "Tahoma", which Linux systems do not have (fontconfig then substitutes one at every text layout).</summary>
 /// <remarks>In a GNOME session (XDG_CURRENT_DESKTOP lists GNOME) the font is GNOME's interface font
 /// (org.gnome.desktop.interface font-name, a Pango font description such as "Adwaita Sans 11") read through the
@@ -41,6 +38,8 @@ function FontconfigMatchFamily(const APattern: string): string;
 /// description ("Adwaita Sans 11", "Cantarell Bold Italic 10.5", "Noto Sans, Sans 14px"); False without a
 /// family.</summary>
 function ParseFontDescription(const ADescription: string; out AFamily: string; out ASize: Single): Boolean;
+
+function AddFontconfigApplicationFont(const FileName: UTF8String; out Family: string): Boolean;
 
 implementation
 
@@ -84,6 +83,8 @@ var
   FcFontMatch: TFcFontMatch;
   FcPatternGetString: TFcPatternGetString;
   FcPatternDestroy: TFcPatternDestroy;
+  FcFreeTypeQuery: function(FileName: PAnsiChar; Face: Cardinal; Blanks: Pointer; out Count: Integer): Pointer; cdecl;
+  FcConfigAppFontAddFile: function(Config: Pointer; FileName: PAnsiChar): Integer; cdecl;
 
 function LoadFontconfig: Boolean;
 begin
@@ -99,6 +100,8 @@ begin
       @FcFontMatch := dlsym(GFcLib, 'FcFontMatch');
       @FcPatternGetString := dlsym(GFcLib, 'FcPatternGetString');
       @FcPatternDestroy := dlsym(GFcLib, 'FcPatternDestroy');
+      @FcFreeTypeQuery := dlsym(GFcLib, 'FcFreeTypeQuery');
+      @FcConfigAppFontAddFile := dlsym(GFcLib, 'FcConfigAppFontAddFile');
     end;
   end;
   Result := Assigned(FcNameParse) and Assigned(FcConfigSubstitute) and Assigned(FcDefaultSubstitute) and
@@ -133,6 +136,29 @@ begin
   finally
     FcPatternDestroy(Pattern);
   end;
+end;
+
+function AddFontconfigApplicationFont(const FileName: UTF8String; out Family: string): Boolean;
+var
+  Pattern: Pointer;
+  Name: PAnsiChar;
+  Faces: Integer;
+begin
+  Family := '';
+  Result := False;
+  if not LoadFontconfig or not Assigned(FcFreeTypeQuery) or not Assigned(FcConfigAppFontAddFile) then
+    Exit;
+  Pattern := FcFreeTypeQuery(PAnsiChar(FileName), 0, nil, Faces);
+  if Pattern = nil then
+    Exit;
+  try
+    if (FcPatternGetString(Pattern, 'family', 0, Name) <> CFcResultMatch) or (Name = nil) then
+      Exit;
+    Family := UTF8ToString(Name);
+  finally
+    FcPatternDestroy(Pattern);
+  end;
+  Result := (Family <> '') and (FcConfigAppFontAddFile(nil, PAnsiChar(FileName)) <> 0);
 end;
 
 function ParseFontDescription(const ADescription: string; out AFamily: string; out ASize: Single): Boolean;

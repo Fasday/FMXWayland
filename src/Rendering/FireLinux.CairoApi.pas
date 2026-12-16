@@ -1,7 +1,4 @@
-﻿{ FireLinux: system Cairo/Pango/GdkPixbuf bindings.
-  Written by Hemul GM. Copyright (c) 2026 Fasday and contributors. MIT license, see LICENSE. }
-
-/// <summary>Bindings of the system libraries cairo, pango, pangocairo, gdk-pixbuf, gobject and glib, loaded with
+﻿/// <summary>Bindings of the system libraries cairo, pango, pangocairo, gdk-pixbuf, gobject and glib, loaded with
 /// dlopen on first use (LoadGraphicsLibraries): programs that never draw with FMX's cairo canvas do not need
 /// them.</summary>
 unit FireLinux.CairoApi;
@@ -107,6 +104,8 @@ type
 /// missing.</summary>
 procedure LoadGraphicsLibraries;
 
+procedure RefreshApplicationFonts;
+
 var
   cairo_image_surface_create: function(Format, Width, Height: Integer): Pointer; cdecl;
   cairo_image_surface_create_for_data: function(Data: Pointer; Format, Width, Height, Stride: Integer): Pointer; cdecl;
@@ -200,6 +199,7 @@ var
   gdk_pixbuf_loader_new: function(): Pointer; cdecl;
   gdk_pixbuf_loader_write: function(Loader, Buffer: Pointer; Count: NativeUInt; Error: PPointer): Integer; cdecl;
   gdk_pixbuf_loader_close: function(Loader: Pointer; Error: PPointer): Integer; cdecl;
+  gdk_pixbuf_loader_set_size: procedure(Loader: Pointer; Width, Height: Integer); cdecl;
   gdk_pixbuf_loader_get_pixbuf: function(Loader: Pointer): Pointer; cdecl;
   gdk_pixbuf_get_width: function(Pixbuf: Pointer): Integer; cdecl;
   gdk_pixbuf_get_height: function(Pixbuf: Pointer): Integer; cdecl;
@@ -208,6 +208,7 @@ var
   gdk_pixbuf_get_pixels: function(Pixbuf: Pointer): PByte; cdecl;
   gdk_pixbuf_new: function(Colorspace, HasAlpha, BitsPerSample, Width, Height: Integer): Pointer; cdecl;
   gdk_pixbuf_save_to_bufferv: function(Pixbuf: Pointer; Buffer: PPointer; Size: PNativeUInt; Format: PAnsiChar; Keys, Values: Pointer; Error: PPointer): Integer; cdecl;
+  g_signal_connect_data: function(Instance: Pointer; Signal: PAnsiChar; Handler, Data, DestroyData: Pointer; Flags: Integer): NativeUInt; cdecl;
   g_object_unref: procedure(Obj: Pointer); cdecl;
   g_free: procedure(Data: Pointer); cdecl;
   g_error_free: procedure(Error: Pointer); cdecl;
@@ -223,6 +224,7 @@ var
   H_cairo: NativeUInt = 0;
   H_pango: NativeUInt = 0;
   H_pangocairo: NativeUInt = 0;
+  pango_fc_font_map_config_changed: procedure(FontMap: Pointer); cdecl;
   H_pixbuf: NativeUInt = 0;
   H_gobject: NativeUInt = 0;
   H_glib: NativeUInt = 0;
@@ -342,11 +344,14 @@ begin
     pango_cairo_show_layout := Sym(H_pangocairo, 'pango_cairo_show_layout');
     pango_cairo_layout_path := Sym(H_pangocairo, 'pango_cairo_layout_path');
     pango_cairo_font_map_get_default := Sym(H_pangocairo, 'pango_cairo_font_map_get_default');
+    // dlsym also searches PangoCairo's dependencies, including its Fontconfig backend on Linux.
+    @pango_fc_font_map_config_changed := dlsym(H_pangocairo, 'pango_fc_font_map_config_changed');
     pango_cairo_context_set_font_options := Sym(H_pangocairo, 'pango_cairo_context_set_font_options');
     OpenLibrary(H_pixbuf, 'libgdk_pixbuf-2.0.so.0');
     gdk_pixbuf_loader_new := Sym(H_pixbuf, 'gdk_pixbuf_loader_new');
     gdk_pixbuf_loader_write := Sym(H_pixbuf, 'gdk_pixbuf_loader_write');
     gdk_pixbuf_loader_close := Sym(H_pixbuf, 'gdk_pixbuf_loader_close');
+    gdk_pixbuf_loader_set_size := Sym(H_pixbuf, 'gdk_pixbuf_loader_set_size');
     gdk_pixbuf_loader_get_pixbuf := Sym(H_pixbuf, 'gdk_pixbuf_loader_get_pixbuf');
     gdk_pixbuf_get_width := Sym(H_pixbuf, 'gdk_pixbuf_get_width');
     gdk_pixbuf_get_height := Sym(H_pixbuf, 'gdk_pixbuf_get_height');
@@ -356,6 +361,7 @@ begin
     gdk_pixbuf_new := Sym(H_pixbuf, 'gdk_pixbuf_new');
     gdk_pixbuf_save_to_bufferv := Sym(H_pixbuf, 'gdk_pixbuf_save_to_bufferv');
     OpenLibrary(H_gobject, 'libgobject-2.0.so.0');
+    g_signal_connect_data := Sym(H_gobject, 'g_signal_connect_data');
     g_object_unref := Sym(H_gobject, 'g_object_unref');
     OpenLibrary(H_glib, 'libglib-2.0.so.0');
     g_free := Sym(H_glib, 'g_free');
@@ -364,6 +370,12 @@ begin
   finally
     GLock.Release;
   end;
+end;
+
+procedure RefreshApplicationFonts;
+begin
+  if Assigned(pango_fc_font_map_config_changed) then
+    pango_fc_font_map_config_changed(pango_cairo_font_map_get_default);
 end;
 
 initialization

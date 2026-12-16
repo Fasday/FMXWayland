@@ -37,13 +37,14 @@ implements what libfmux did:
 | `src/Backends/Wayland` | Wayland FMUX adapter, compositor protocol, input, drag and drop, and the native surface service. |
 | `src/Backends/X11` | X11 FMUX adapter and Xlib bindings for windows, XImage presentation, input and the ICCCM clipboard. |
 | `src/Rendering`, `src/Dialogs` | Shared rendering, EGL contexts, Vulkan, D-Bus and file dialogs. |
-| `FireLinux.Cairo`, `FireLinux.CairoApi` | FMX's default Linux canvas (`FMX.Canvas.Linux`) served by the FMUX canvas, text layout, bitmap codec and font functions on the system's cairo, Pango and gdk-pixbuf (loaded with `dlopen` on first use); contributed by [Hemul GM](https://github.com/HemulGM) |
+| `FireLinux.Cairo`, `FireLinux.CairoApi` | FMX's default Linux canvas (`FMX.Canvas.Linux`) served by the FMUX canvas, text layout and bitmap codec functions on the system's cairo, Pango and gdk-pixbuf (loaded with `dlopen` on first use); contributed by [Hemul GM](https://github.com/HemulGM) |
 | `FireLinux.Wayland.Platform` | The Wayland side, independent of FMX: connection and globals, outputs, the event loop (display fd + eventfd for wake-ups + timers + watched descriptors, `prepare_read`/`read_events` so other readers such as Vulkan WSI can share the display), `TWlWindow` (xdg_toplevel / xdg_popup, wl_shm double/triple buffering, frame callbacks, damage, scale, client-side decorations, export with xdg-foreign), pointer, keyboard (xkbcommon keymap, key repeat, compose/dead keys), cursors (cursor-shape-v1 or an Xcursor theme through libwayland-cursor), clipboard (wl_data_device) |
 | `FireLinux.Dialogs`, `FireLinux.DialogTypes`, `FireLinux.Portal`, `FireLinux.DBus`, `FireLinux.FileDialog` | Dialogs behind a replaceable backend: file dialogs through the xdg-desktop-portal FileChooser (over a small D-Bus client in Pascal, no libdbus), FMX's own file dialog form when there is no portal, message dialogs and input queries with FMX's forms (see [Dialogs](#dialogs)); contributed by [Hemul GM](https://github.com/HemulGM) |
 | `FireLinux.Wayland.Client`, `FireLinux.Xkb`, `FireLinux.Wayland.Cursor` | Bindings of libwayland-client, libxkbcommon, libwayland-cursor, loaded with `dlopen`: programs start without link-time dependencies and say what is missing |
 | `src\Backends\Wayland\Protocols\FireLinux.Wayland.Protocol.*` | Generated from the protocol XML files in `protocols\` by `tools\gen-wayland.ps1`, a small wayland-scanner for Pascal |
 | `FireLinux.Keys` | XKB keysyms / evdev codes -> FMX virtual keys |
 | `FireLinux.Wayland.Native` | `IFireLinuxNativeWindow`, the contract for GPU canvases (below) |
+| `FireLinux.FontManager` | FMX application font registration and enumeration through Fontconfig and Pango |
 | `FireLinux.FmuxLoad` | Calls `FMUX.Api.LoadLib` from `FMUX.Api`'s implementation uses, before FMX's units that call the FMUX functions initialize, whatever unit a program reaches first (the cycle `FMUX.Api` → `FireLinux.Backend.Factory` → FMX → `FMX.Platform.Linux` → `FMUX.Api` otherwise let `FMX.Platform.Linux` call `FmuxSetLog` while it was nil) |
 | `FireLinux.Frame` | `IFireLinuxWindowFrame`, the contract for programs that draw their own title bar (below) |
 | `FireLinux.SystemFont` | FMX's `IFMXSystemFontService`: the default font of `TFont` (GNOME's `font-name` through the settings portal, else fontconfig's `sans-serif`) |
@@ -94,15 +95,20 @@ existing windows to another backend.
 
 The X11 backend supports toplevels and popups, window-manager decorations, movement/resizing, maximize/minimize,
 fullscreen requests, mouse/capture/wheel, keyboard shortcuts and compose, timers and main-thread wake-ups,
-modal forms, UTF-8 text clipboard (including cross-process INCR transfers), and the existing dialogs. Portal
+modal forms, clipboard with cross-process INCR transfers, and the existing dialogs. Portal
 dialogs receive an `x11:<window-id>` parent. Incoming clipboard transfers are limited to 16 MiB and five seconds.
 
 Transparent forms and popups use an ARGB32 visual with a matching colormap and image depth when a compositor
 is present (`libXrender.so.1` validates the alpha format). Without a compositor, the Shape extension
 (`libXext.so.6`) clips transparent padding; that fallback has binary transparency rather than soft shadows.
 
+X11 publishes window icons with _NET_WM_ICON. XDND supports local drags and transfers of text and file lists to and
+from other applications, including incremental transfers. Outbound XDND defaults to Copy. When IBus is selected
+(for example with `XMODIFIERS=@im=ibus`), FireLinux connects to the daemon via D-Bus. XIM serves other input methods
+and remains available when the direct IBus connection cannot be opened.
+
 **Current X11 limitations:** scale is 1 and the X screen is reported as one display (no per-monitor RandR/HiDPI);
-window rectangles describe the client area; no XIM/IME. Vulkan presentation through `IFireLinuxNativeWindow`
+window rectangles describe the client area. Vulkan presentation through `IFireLinuxNativeWindow`
 remains Wayland-only; the supported X11 canvases are Cairo and Skia.
 
 **Custom title bars:** the X11 backend also provides the `IFireLinuxWindowFrame` contract (the GUID
@@ -169,6 +175,19 @@ device-independent pixels (11 pt = 14.7, as Windows reports its 9 pt message fon
 portal (it is given 1.5 seconds) or with `FIRELINUX_PORTAL=0`, it is the desktop's sans-serif font as fontconfig
 resolves it at FMX's default size of 12 (libfmux registers no such service: FMX used 12 there too).
 `FIRELINUX_FONT="family[,size]"` overrides both.
+
+## Clipboard and application fonts
+
+On Wayland and X11, `IFMXExtendedClipboardService` supports text, images and custom MIME data. Use
+`FmuxClipboardSetArray` to publish several representations in one operation. Images are published as PNG
+and decoded using GdkPixbuf. Each transferred format is limited to 16 MiB, and clipboard images are limited
+to 16 million pixels. Wayland needs a seat and an input serial to publish a selection to other applications.
+A value copied before the first input is available within the process and is published on the next pointer or key event.
+
+Use `TFontManager.AddCustomFontFromFile` or `AddCustomFontFromStream` to register fonts for the application.
+Register separate Regular, Bold, and Italic files under the same family and select the face through the FMX
+font style. FireLinux lists the family once. Cairo/Pango refreshes its font map after each new file.
+The input stream may be freed after registration. Run clipboard and font operations on the FMX UI thread.
 
 ## Dialogs
 
@@ -405,19 +424,20 @@ UTF-8 indices are converted to UTF-16 safely, with a 4000-byte surrounding windo
 caret movement and scrolling. Standard FMX disables IME for password fields; no password surrounding text is sent.
 Read-only and disabled-IME controls do not enable the protocol. No new runtime binary library is required.
 
-The session must offer text-input-v3 and have an input method integrated with its compositor. The current WSLg
-used for this project advertises `zwp_text_input_manager_v1`, not v3: v3 cannot activate there. Without v3,
-keyboard/xkb compose still works. A v1 adapter is not implemented. CJK glyph rendering already uses Pango's font
-fallback, independently of IME; the system needs fonts covering the requested characters.
+FireLinux prefers text-input-v3 and falls back to text-input-v1 when the compositor only offers v1,
+as older WSLg does. The v1 transport uses the current keyboard focus, commit-state serials, surrounding
+text, preedit, committed text, byte-based deletion and IME key events. Both transports require an input
+method integrated with the compositor. XKB compose remains available without either protocol. Pango
+renders CJK glyphs independently of the input method.
 
-The stock FMUX callbacks carry the preedit string but no cursor/segment attributes. The existing FMX Linux text
-service therefore draws its standard composition decoration; exact intra-preedit selection/cursor styling is
-not forwarded. See the vendored `protocols/text-input-unstable-v3.xml` for the protocol contract.
+The standard styled `TEdit` and `TMemo` render the caret and segment decorations inside the preedit.
+Wayland v1 supplies segment styles, and v3 supplies a cursor or selection range. Both can hide the preedit
+caret. On X11, FireLinux receives the original preedit caret offset and segment styles directly from IBus.
+Other XIM input methods can supply this information through client-side preedit callbacks.
 
-`tests\TextInputChecks.dpr` exercises real Wayland messages against a private Python standard-library fixture;
-`tests\FMXImeChecks.dpr` routes those messages through real FMX controls. Build the latter with
-`-SearchPath samples\Hello`, then run `sh tests/text-input-checks.sh <binary> fmx` (or `memo`, `password`,
-`readonly`). Use `core` for TextInputChecks. Tests need no desktop input, IME installation or extra server library.
+Build `tests/WaylandProtocolChecks.dpr` and run `python3 tests/wayland-protocol-checks.py <binary>`
+for v1/v3 wire tests, preedit caret and segment rendering in `TEdit` and `TMemo`, popup grabs and geometry,
+and binary MIME drag-and-drop. The Python fixture uses a separate Wayland socket and needs no installed IME.
 
 ## Main menus on Wayland
 
@@ -455,9 +475,18 @@ file copy/move itself. `Link` and `Ask` are not offered.
 
 Outgoing drags use the registered `IFMXDragDropService.BeginDragDrop(Form, DragObject, Bitmap)` or FMX automatic
 drag mode. This service preserves `Source`, `Files` and `TValue` for drags between this process's controls/windows;
-automatic drags also read the source's `Data`. A string `Data` and the file list are exported to other Wayland
-applications. Other `TValue` types remain within the process. The optional bitmap is displayed as a drag icon
+automatic drags also read the source's `Data`. Both backends export strings, file lists or the explicit
+MIME offers carried by `TFireLinuxDragData` in `TDragObject.Data` from `FireLinux.DragFormats`.
+Set `Formats` to MIME names and byte payloads. Incoming drags prefer a file list or plain text if offered.
+For other MIME types, the first supported offer is delivered as `TFireLinuxDragMime` in `TDragObject.Data`.
+Use `SetFireLinuxDragMimePreferences` on the UI thread to prefer specific MIME types over files and text.
+Application objects remain available for in-process drags. The optional bitmap is displayed as a drag icon
 (up to 512 × 512 pixels). `OnDragEnd` runs once on finish/cancel, unless the source is destroyed.
+
+An outgoing `TFireLinuxDragData` can specify `Actions` and a `Finished` callback. The callback receives
+the negotiated operation or `None` on cancellation. For Xdnd v5, Shift requests Move and Ctrl+Shift
+requests Link when offered. Older Xdnd peers use Copy. Wayland negotiates Copy or Move; core
+`wl_data_device` has no Link action. Code that moves data must do so only after successful completion.
 
 Start from a live pointer press: Wayland refuses a keyboard serial or a programmatic drag without a grab.
 Incoming drags support data-device versions 1–3; outgoing drags require v3 for reliable `dnd_finished` notification.
@@ -884,7 +913,7 @@ scale) and follows sizes set from code later. What the compositors do with it ([
 
 Tested on WSLg (Weston-based, RDP; xdg_wm_base 1, no xdg-decoration, no cursor-shape, no fractional-scale), and
 headless on Weston 9, 10, 14, 15, sway 1.11, KWin 6.6 and GNOME Shell 50 (see [Compositors](#compositors)); the cairo
-canvas on Weston 14 and sway 1.11. 108 of 186 FMUX functions are assigned; the full list:
+canvas on Weston 14 and sway 1.11. 113 of 186 FMUX functions are assigned; the full list:
 [docs/FMUX-STATUS.md](docs/FMUX-STATUS.md).
 
 | Area | FMUX functions | Status |
@@ -893,32 +922,31 @@ canvas on Weston 14 and sway 1.11. 108 of 186 FMUX functions are assigned; the f
 | Timers | FmuxCreateTimer, FmuxDestroyTimer | implemented |
 | Windows | FmuxCreateWindow, FmuxDestroyWindow, FmuxShowWindow, FmuxSetWindowState, FmuxSetWindowTitle, FmuxGet/SetClientSize, FmuxGetWindowRect, FmuxInvalidateRect, FmuxProcessUpdates, FmuxClientToScreen, FmuxScreenToClient, FmuxGetWindowScale, FmuxGet/SetWindowFullScreen, FmuxShowModal, FmuxSetMainWindow | implemented |
 | Windows (Wayland limits) | FmuxSetWindowRect (position virtual), FmuxSetWindowIcon (xdg-toplevel-icon-v1), FmuxActivateWindow/FmuxWindowBringToFront (xdg-activation request), FmuxWindowSendToBack (no-op), FmuxSetCapture/ReleaseCapture (implicit grab), FmuxGetWindowNativeHandle/DrawingHandle (wl_surface) | partial |
-| Popups | through FmuxCreateWindow (Popup) / FmuxShowWindow | implemented (xdg_popup, no grab; made once the parent window is mapped) |
+| Popups | through FmuxCreateWindow (Popup) / FmuxShowWindow | input-serial grabs, in-place repositioning on xdg-shell v3+, and remapping on older versions |
 | Screens | FmuxGetScreenSize, FmuxGetScreenScale, FmuxGetDisplayFromWindow, FmuxGetDisplayFromPoint; FmuxGetDisplayInfo (work area = output) | implemented / partial |
 | Mouse, cursor | FmuxGetMousePos (partial: last position over an own window), FmuxSetCursor | implemented |
 | Keyboard | (FmuxKey callback): xkbcommon, repeat, compose, layout-independent shortcuts | implemented |
 | Painting, bitmaps (both canvases) | FmuxBitmapCreate, FmuxBitmapDestroy, FmuxGetBitmapInfo, FmuxCanvasDrawBitmap | implemented |
 | FMX's default canvas (cairo, Pango, gdk-pixbuf) | FmuxCreateContext, FmuxDestroyContext, FmuxSave/Restore, FmuxSetClipRects, FmuxIntersect/ExcludeClipRect, FmuxCanvas* (paths, fills, strokes, dashes, gradients, bitmap brushes, matrix, quality, clear, PtInPath), FmuxCreateTextLayout ... FmuxLayoutToPath, FmuxBitmapLoad, FmuxBitmapSave | implemented |
 | Clipboard | FmuxClipboardHas/Get/SetText | implemented |
-| Clipboard, other formats | FmuxClipboardHas/GetImage, FmuxClipboardHas/GetCustom (report "none"); FmuxClipboardSetImage/SetCustom/SetArray | partial / stub |
+| Clipboard, other formats | FmuxClipboardHas/Get/SetImage, FmuxClipboardHas/Get/SetCustom, FmuxClipboardSetArray | images, custom MIME types and simultaneous formats on Wayland and X11 |
 | Dialogs | FmuxFilesDialog (portal's file dialog, FMX's own without a portal) | implemented |
 | Dialogs | FmuxMessageDialog (FMX's own dialog form, or the backend's), FmuxInputQuery (the backend's; FMX uses its own input query anyway) | partial |
-| IME | FmuxImeEnterControl/ExitControl/SetCaretPos | text-input-v3; stock FMUX preedit attribute limit |
+| IME | FmuxImeEnterControl/ExitControl/SetCaretPos | Wayland text-input-v3/v1 and X11 IBus/XIM with styled preedit in standard FMX editors |
 | Tooltips, gestures | FmuxAddTooltip/RemoveTooltip, FmuxAdd/RemoveGestureRecognizer (no-ops) | partial |
 | OpenGL contexts | FmuxCreateSharedContext, FmuxCreateThreadContext, FmuxMakeCurrentContext | EGL; shared desktop GL contexts for TViewport3D |
 | PDF canvas | FmuxCreatePDFContext | stub |
-| Fonts | FmuxGetFontCount, FmuxGetFontName (the system's families); FmuxAddCustomFont, FmuxAddCustomFontFromData; FMX's IFMXSystemFontService (default font: GNOME's font-name through the settings portal, else fontconfig's sans-serif) | partial / stub; service implemented |
+| Fonts | FmuxGetFontCount, FmuxGetFontName, FmuxAddCustomFont, FmuxAddCustomFontFromData, IFMXSystemFontService | system families and application fonts from files or memory on both backends |
 | Main menu | IFMXMenuService / FireLinux.Menus | TMainMenu rendered inside the window; xdg_popup submenus; legacy FMUX menu slots bypassed |
 | Printing, PDF | FmuxEnumPrinters ... FmuxSetAlwaysAskOutputFile | stub |
 | Web view, media, video capture | FmuxCreateWebView..., FmuxCreateMedia..., FmuxCaptureDeviceEnum... | stub |
 | Shell | FmuxOpenFile, FmuxOpenUrl, FmuxGetFileIcon, FmuxGetFileType | stub |
-| Drag and drop | FmuxBeginDragDrop / IFMXDragDropService | text, files, internal FMX data over wl_data_device |
+| Drag and drop | FmuxBeginDragDrop / IFMXDragDropService | Wayland and X11 text, files, custom MIME payloads and internal FMX data |
 | Synthetic events, screenshots | FmuxGen*, FmuxTakeScreenshot, FmuxGetCursor... | stub |
 
 ## What does not work yet
 
-- FMX's default canvas: custom fonts (`TFontManager` / `FmuxAddCustomFont`: fontconfig application fonts are not
-  wired yet), printing and PDF (`FmuxCreatePDFContext`). Pango spaces wrapped lines by the font's
+- FMX's default canvas: printing and PDF (`FmuxCreatePDFContext`). Pango spaces wrapped lines by the font's
   metrics, a little wider than Skia for some fonts (Ubuntu); FMX's own dialogs size themselves to it.
 - External presentation (FastCanvas): no frame callbacks drive FMX's paints of such a window (FMX paints when it
   invalidates; with `MAILBOX` the presenter may draw more frames than the output shows); the acknowledgement of a
@@ -926,14 +954,15 @@ canvas on Weston 14 and sway 1.11. 108 of 186 FMUX functions are assigned; the f
   thread can still fall between the two (a window going from one maximized size to another: not seen in the tests);
   popups and transparent forms of a GPU canvas go through FireLinux's frames (FastCanvas reads them back); tested on
   lavapipe only (WSL has no GPU driver with Wayland presentation).
-- Clipboard images and custom formats, touch and gestures, tooltips, printing, web browser, media player.
-- X11 currently omits Wayland-specific drag and drop, text-input-v3 and the xdg-toplevel-icon protocol.
+- Touch and gestures, tooltips, printing, web browser, media player.
 - File dialogs: a selection that exceeds the FMUX filename buffer is rejected without returning a partial list; the portal's
   dialogs always ask before overwriting; `TSaveDialog.DefaultExt` is not passed by FMX. FMX's own file dialog has
   no places/bookmarks, icons or previews.
-- Window positions are not under the program's control (Wayland); `Position = poScreenCenter` and the like have no
-  effect. Popups do not grab the pointer (xdg_popup.grab): they close like other FMX popups (a click elsewhere in
-  the program, or the form losing activation when another application is clicked).
+- Wayland toplevel positions are compositor-controlled. `Position = poScreenCenter` is virtual and
+  xdg-shell has no request to lower a toplevel. Popups opened directly from a valid input event can use an
+  explicit grab and close when the compositor dismisses them. Timer-triggered popups use the normal FMX
+  dismissal path. xdg-shell v3 and later reposition and resize an existing popup without remapping it.
+  Older versions recreate the popup when its geometry changes.
 - Scale changes after start (moving a window to a monitor with another scale) are reported to FMX with
   `TScaleChangedMessage`; tested only in the form of new windows getting the fractional scale after the output's
   integer one (fractional scaling itself is tested on sway, KWin and GNOME Shell at 1.5).
@@ -980,18 +1009,17 @@ canvas on Weston 14 and sway 1.11. 108 of 186 FMUX functions are assigned; the f
    now FMX paints at the pace of its invalidations), and the acknowledgement of a configure in the presenter's own
    commit (now FireLinux sends it next to the new size's state: a commit of the presenter's thread can fall in
    between).
-2. **IME**: text-input-v1 for older WSLg, and an extension for precise preedit cursor and segment styling.
-3. **Decorations**: polish the client-side ones (shadows, theme colors, `prefers-color-scheme` through the portal).
+2. **Decorations**: polish the client-side ones (shadows, theme colors, `prefers-color-scheme` through the portal).
    xdg-decoration where offered, the tests on KWin, sway and GNOME Shell and `IFireLinuxWindowFrame` for programs
    with their own title bar are done; next for it: window geometry insets (shadows, resize borders outside the
    window), the desktop's dark/light preference (settings portal; GNOME's font is read through it already).
-4. **Clipboard and drag and drop**: image and custom clipboard formats, primary selection and more drag MIME types.
-5. `FmuxOpenUrl`/`FmuxOpenFile` through the OpenURI portal (the D-Bus client is there) or `xdg-open`; the dark style
+3. **Clipboard**: primary selection.
+4. `FmuxOpenUrl`/`FmuxOpenFile` through the OpenURI portal (the D-Bus client is there) or `xdg-open`; the dark style
    preference through the Settings portal.
-6. **Menus**: optional desktop global-menu export and accessibility integration.
-7. Popup grabs, popup repositioning and touch events.
-8. **X11**: extend screen support with RandR and add XIM.
-9. Packaging: a design-time/package setup so the IDE builds Linux FMX projects with FireLinux without copying paths.
+5. **Menus**: optional desktop global-menu export and accessibility integration.
+6. Touch events.
+7. **X11**: extend screen support with RandR.
+8. Packaging: a design-time/package setup so the IDE builds Linux FMX projects with FireLinux without copying paths.
 
 ## Contributors
 

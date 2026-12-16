@@ -1,7 +1,4 @@
-﻿{ FireLinux: a small D-Bus client over Unix sockets, using only the Delphi RTL.
-  Written by Hemul GM. Copyright (c) 2026 Fasday and contributors. MIT license, see LICENSE. }
-
-/// <summary>A small D-Bus client (no libdbus): a private connection to the session bus over its Unix socket, SASL
+﻿/// <summary>A small D-Bus client (no libdbus): a private connection to the session bus over its Unix socket, SASL
 /// EXTERNAL authentication, method calls and signals with the marshalled values of the D-Bus wire format.</summary>
 /// <remarks>Main thread only (a connection is not shared between threads). Outgoing messages are little endian;
 /// incoming ones may be either. No Unix file descriptors are passed (NEGOTIATE_UNIX_FD is not asked for).</remarks>
@@ -103,8 +100,8 @@ type
     /// <summary>Stops calling the pump (cleanup may need to close a portal request after the application's pump
     /// stopped).</summary>
     procedure StopPumping;
-    /// <summary>Waits up to TimeoutMs for the signal Intf.Member on Path (0: only what has arrived); nil when none
-    /// came.</summary>
+    /// <summary>Waits up to TimeoutMs for a signal on Path and Intf (0: only what has arrived).
+    /// An empty Member accepts any signal on that interface in arrival order.</summary>
     function WaitSignal(const Path, Intf, Member: string; TimeoutMs: Integer): TDBusMessage;
     property UniqueName: string read FUniqueName;
     property Fd: Integer read FFd;
@@ -1181,14 +1178,16 @@ var
   Deadline: Int64;
 begin
   for I := 0 to FSignals.Count - 1 do
-    if (FSignals[I].Path = Path) and (FSignals[I].Intf = Intf) and (FSignals[I].Member = Member) then
+    if (FSignals[I].Path = Path) and (FSignals[I].Intf = Intf) and
+      ((Member = '') or (FSignals[I].Member = Member)) then
       Exit(FSignals.Extract(FSignals[I]));
   Deadline := MonotonicMs + TimeoutMs;
   repeat
     Msg := Receive(Integer(Max(0, Deadline - MonotonicMs)));
     if Msg = nil then
       Exit(nil);
-    if (Msg.Kind = KindSignal) and (Msg.Path = Path) and (Msg.Intf = Intf) and (Msg.Member = Member) then
+    if (Msg.Kind = KindSignal) and (Msg.Path = Path) and (Msg.Intf = Intf) and
+      ((Member = '') or (Msg.Member = Member)) then
       Exit(Msg);
     Keep(Msg);
   until False;

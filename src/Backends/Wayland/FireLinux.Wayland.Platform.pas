@@ -1,13 +1,10 @@
-﻿{ FireLinux: native Wayland platform for Delphi FireMonkey on Linux.
-  Copyright (c) 2026 Fasday. MIT license, see LICENSE. }
-
-/// <summary>The Wayland side of FireLinux, independent of FMX: the connection and its globals, outputs, the event
+﻿/// <summary>The Wayland side of FireLinux, independent of FMX: the connection and its globals, outputs, the event
 /// loop (display fd + eventfd for wake-ups + timers + watched descriptors), windows (xdg_toplevel / xdg_popup
 /// surfaces painted through wl_shm buffers, exported with xdg-foreign for other clients' dialogs), pointer, keyboard
 /// (xkbcommon, key repeat, compose), cursors and the clipboard.</summary>
 /// <remarks>Everything runs on the main thread except TWlDisplay.Wake. FireLinux.Wayland.Fmux adapts this to the FMUX API
 /// that FMX for Linux calls.</remarks>
-unit FireLinux.Wayland.Platform;
+unit FireLinux.Wayland.platform;
 
 interface
 
@@ -15,14 +12,18 @@ interface
 
 uses
   System.SysUtils, System.Types, System.Classes, System.Generics.Collections,
-  System.Generics.Defaults, FireLinux.RasterFrame, FireLinux.Wayland.Client, FireLinux.Wayland.Protocol.Wayland,
-  FireLinux.Wayland.Protocol.XdgShell, FireLinux.Wayland.Protocol.XdgDecorationUnstableV1,
-  FireLinux.Wayland.Protocol.Viewporter, FireLinux.Wayland.Protocol.FractionalScaleV1,
-  FireLinux.Wayland.Protocol.CursorShapeV1, FireLinux.Wayland.Protocol.XdgActivationV1,
+  System.Generics.Defaults, FireLinux.RasterFrame, FireLinux.Wayland.Client,
+  FireLinux.Wayland.Protocol.Wayland, FireLinux.Wayland.Protocol.XdgShell,
+  FireLinux.Wayland.Protocol.XdgDecorationUnstableV1,
+  FireLinux.Wayland.Protocol.Viewporter,
+  FireLinux.Wayland.Protocol.FractionalScaleV1,
+  FireLinux.Wayland.Protocol.CursorShapeV1,
+  FireLinux.Wayland.Protocol.XdgActivationV1,
   FireLinux.Wayland.Protocol.XdgForeignUnstableV2, FireLinux.Xkb,
   FireLinux.Wayland.Cursor, FireLinux.Wayland.Protocol.TextInputUnstableV3,
-  FireLinux.Wayland.TextInput, FireLinux.Wayland.DragDrop,
-  FireLinux.Wayland.Protocol.XdgToplevelIconV1;
+  FireLinux.Wayland.TextInput, FireLinux.Wayland.Protocol.TextInputUnstableV1,
+  FireLinux.Wayland.DragDrop, FireLinux.DragFormats,
+  FireLinux.Wayland.Protocol.XdgToplevelIconV1, FireLinux.Clipboard;
 
 const
   /// <summary>Bits of the modifier and button state passed with input events (the values of FMUX_STATE_*).</summary>
@@ -42,19 +43,18 @@ type
 
   /// <summary>What a window is on the Wayland side.</summary>
   TWlWindowKind = (Toplevel, Popup);
+
   /// <summary>State of a toplevel (the values of TFmuxWindowState / FMX TWindowState).</summary>
-
   TWlWindowState = (Normal, Minimized, Maximized);
+
   /// <summary>Kinds of pointer events delivered to windows.</summary>
-
   TWlPointerEvent = (Move, Down, Up, Wheel, Leave);
+
   /// <summary>Kinds of key events delivered to windows.</summary>
-
   TWlKeyEvent = (Down, Up);
-  /// <summary>Parts of client-side decorations.</summary>
 
-  TWlDecoPart = (None, Title, Minimize, Maximize, Close, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft,
-    BottomRight);
+  /// <summary>Parts of client-side decorations.</summary>
+  TWlDecoPart = (None, Title, Minimize, Maximize, Close, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight);
 
   /// <summary>A wl_shm buffer (shared memory, 4 bytes per pixel, premultiplied BGRA in memory).</summary>
   TWlBuffer = class
@@ -127,6 +127,10 @@ type
     FXdgSurface: Pxdg_surface;
     FToplevel: Pxdg_toplevel;
     FPopup: Pxdg_popup;
+    FPopupGrabbed: Boolean;
+    FPopupToken: UInt32;
+    FPopupGeometry: TRect;
+    FPopupGeometryPending: Boolean;
     FDecoration: Pzxdg_toplevel_decoration_v1;
     FViewport: Pwp_viewport;
     FFractional: Pwp_fractional_scale_v1;
@@ -232,7 +236,10 @@ type
     procedure PaintWindowIcon(const Frame: TRasterFrame; const X, Y, Size: Integer);
     procedure UpdateGeometry;
     function InsetsFor(const AState: TWlWindowState; const AFullScreen: Boolean): TRect;
+    function PopupPositioner(const X, Y: Single; Width, Height: Integer): Pxdg_positioner;
     procedure CreatePopupRole;
+    procedure DestroyPopupRole;
+    function RepositionPopup(const X, Y: Single; Width, Height: Integer): Boolean;
     procedure DestroyRole;
     procedure HideChildPopups;
     function CanParentPopups: Boolean;
@@ -459,6 +466,9 @@ type
     FExporter: Pzxdg_exporter_v2;
     FTextInputManager: Pzwp_text_input_manager_v3;
     FTextInputManagerName: UInt32;
+    FTextInputManagerV1: Pzwp_text_input_manager_v1;
+    FTextInputManagerV1Name: UInt32;
+    FUsingTextInputV1: Boolean;
     FTextInput: TWaylandTextInput;
     FTextInputWindow: TWlWindow;
     FTextState: TFunc<TWaylandTextState>;
@@ -520,6 +530,8 @@ type
     FRepeatKey: UInt32;
     FRepeatTimer: NativeInt;
     FLastInputSerial: UInt32;
+    FPopupInputSerial: UInt32;
+    FPopupInputWindow, FGrabPopup: TWlWindow;
     FLastInputWindow: TWlWindow;
     FDragPressSerial: UInt32;
     FDragPressWindow: TWlWindow;
@@ -548,7 +560,7 @@ type
     FDragIconBuffer: TWlBuffer;
     FDataWrites: TObjectList<TWlDataWrite>;
     FOwnSource: Pwl_data_source;
-    FOwnText: UTF8String;
+    FOwnClipboard: TClipboardItems;
     FOwnLocal: Boolean;
     procedure HandleGlobal(const AName: UInt32; const AInterface: string; const AVersion: UInt32);
     procedure HandleGlobalRemove(const AName: UInt32);
@@ -572,6 +584,7 @@ type
     procedure ReleaseXkb;
     function ReadOffer(const AOffer: TWlDataOffer; const AMimeType: string; out AData: TBytes): Boolean;
     procedure CreateTextInput;
+    procedure ImeKey(Sym: Cardinal; Pressed: Boolean; Shift: TShiftState);
     procedure ClearDragOffer(const Notify: Boolean);
     procedure UpdateDrag;
     procedure DropDrag;
@@ -614,12 +627,9 @@ type
     function OrderedOutputs: TArray<TWlOutput>;
     /// <summary>Pointer position in virtual screen coordinates.</summary>
     function PointerScreenPos: TPointF;
-    /// <summary>True when the clipboard holds text.</summary>
-    function ClipboardHasText: Boolean;
-    /// <summary>Text of the clipboard ('' if none); waits for the owner up to 2 seconds.</summary>
-    function ClipboardGetText: string;
-    /// <summary>Puts text into the clipboard (this client becomes the selection owner).</summary>
-    procedure ClipboardSetText(const AText: string);
+    function ClipboardHasFormat(const Mime: string): Boolean;
+    function ClipboardReadFormat(const Mime: string; out Bytes: TBytes): Boolean;
+    procedure ClipboardWriteFormats(const Items: TClipboardItems);
     /// <summary>The globals the compositor announced ('wl_compositor:4,wl_shm:1,...'), for diagnostics.</summary>
     function GlobalsText: string;
     procedure BeginTextInput(Window: TWlWindow; const State: TFunc<TWaylandTextState>; const Apply: TProc<TWaylandTextBatch>; const Cancel: TProc);
@@ -965,39 +975,32 @@ const
 
 procedure PopupConfigure(AData: Pointer; AXdgPopup: Pxdg_popup; AX, AY, AWidth, AHeight: Int32); cdecl;
 var
-  W: TWlWindow;
-  NewOrigin: TPointF;
+  Window: TWlWindow;
 begin
-  W := TWlWindow(AData);
-  WlLog(TWlLogLevel.Debug, 'popup configure %d,%d %dx%d (asked %d,%d %dx%d)', [AX, AY, AWidth, AHeight, W.FPopupAskX,
-      W.FPopupAskY, W.FWidth, W.FHeight]);
-  if W.FParent <> nil then
-  begin
-    // AX, AY: relative to the parent's window geometry (its decorations included).
-    NewOrigin := PointF(W.FParent.FOrigin.X + AX - W.FParent.DecorationInsets.Left,
-      W.FParent.FOrigin.Y + AY - W.FParent.DecorationInsets.Top);
-    if (Abs(NewOrigin.X - W.FOrigin.X) >= 1) or (Abs(NewOrigin.Y - W.FOrigin.Y) >= 1) then
-    begin
-      W.FOrigin := NewOrigin;
-      W.DoMoved;
-    end;
-  end;
-  if (AWidth > 0) and (AHeight > 0) and ((AWidth <> W.FWidth) or (AHeight <> W.FHeight)) then
-  begin
-    W.FWidth := AWidth;
-    W.FHeight := AHeight;
-    W.DoResized;
-  end;
+  Window := TWlWindow(AData);
+  WlLog(TWlLogLevel.Debug, 'popup configure %d,%d %dx%d (asked %d,%d %dx%d)', [AX, AY, AWidth, AHeight,
+      Window.FPopupAskX, Window.FPopupAskY, Window.FWidth, Window.FHeight]);
+  // xdg_surface.configure terminates this transaction. Acknowledge it before resizing or painting.
+  Window.FPopupGeometry := Rect(AX, AY, AX + AWidth, AY + AHeight);
+  Window.FPopupGeometryPending := True;
 end;
 
 procedure PopupDone(AData: Pointer; AXdgPopup: Pxdg_popup); cdecl;
+var
+  Window: TWlWindow;
+  Display: TWlDisplay;
 begin
+  Window := TWlWindow(AData);
+  Display := Window.FDisplay;
   WlLog(TWlLogLevel.Debug, 'popup dismissed by the compositor', []);
-  TWlWindow(AData).DoPopupDone;
+  Window.DoPopupDone;
+  if Display.FWindows.Contains(Window) and (Window.FPopup = AXdgPopup) then
+    Window.Hide;
 end;
 
 procedure PopupRepositioned(AData: Pointer; AXdgPopup: Pxdg_popup; AToken: UInt32); cdecl;
 begin
+  WlLog(TWlLogLevel.Trace, 'popup repositioned (token %u)', [AToken]);
 end;
 
 const
@@ -1192,7 +1195,8 @@ procedure PointerButton(AData: Pointer; AWlPointer: Pwl_pointer; ASerial, ATime,
 var
   D: TWlDisplay;
   Bit, State: Integer;
-  W: TWlWindow;
+  W, PreviousWindow, PressWindow: TWlWindow;
+  PreviousSerial: UInt32;
 begin
   D := TWlDisplay(AData);
   case AButton of
@@ -1206,7 +1210,10 @@ begin
     Exit;
   end;
   W := D.FPointerWindow;
+  PressWindow := D.FPressWindow;
   D.FLastInputSerial := ASerial;
+  if D.FOwnLocal then
+    D.ClipboardWriteFormats(D.FOwnClipboard);
   // Before the window hears of it: a press handler may start a move (IFireLinuxWindowFrame.BeginMove) with it.
   if AState = WL_POINTER_BUTTON_STATE_PRESSED then
   begin
@@ -1223,51 +1230,65 @@ begin
     // Released without a drag: a click, no move.
     D.FMoveWindow := nil;
   end;
-  if WlLogEnabled(TWlLogLevel.Trace) then
-    WlLog(TWlLogLevel.Trace, 'button %x state %d time %u at %.1f,%.1f (last press %u)', [AButton, AState, ATime,
-        D.FPointerPos.X, D.FPointerPos.Y, D.FLastClickTime]);
-  if (W <> nil) and D.FPointerOnDeco then
-  begin
-    if AState = WL_POINTER_BUTTON_STATE_PRESSED then
-      W.DecoPointer(TWlPointerEvent.Down, D.FPointerPos.X, D.FPointerPos.Y, Bit, ASerial)
-    else
-      W.DecoPointer(TWlPointerEvent.Up, D.FPointerPos.X, D.FPointerPos.Y, Bit, ASerial);
-    Exit;
-  end;
+  PreviousWindow := D.FPopupInputWindow;
+  PreviousSerial := D.FPopupInputSerial;
+  D.FPopupInputWindow := W;
   if AState = WL_POINTER_BUTTON_STATE_PRESSED then
-  begin
-    D.FLastInputWindow := W;
-    D.FButtons := D.FButtons or Bit;
-    D.FDragPressWindow := W;
-    D.FDragPressSerial := ASerial;
-    State := D.FModState or Bit;
-    if (D.FLastClickButton = Bit) and (D.FLastClickWindow = W) and (ATime - D.FLastClickTime <= CDoubleClickMs) and
-      (Abs(D.FLastClickPos.X - D.FPointerPos.X) <= CDoubleClickDistance) and
-      (Abs(D.FLastClickPos.Y - D.FPointerPos.Y) <= CDoubleClickDistance) then
+    D.FPopupInputSerial := ASerial
+  else if (W <> nil) and (W = PressWindow) then
+    D.FPopupInputSerial := D.FPressSerial
+  else
+    D.FPopupInputSerial := 0;
+  try
+    if WlLogEnabled(TWlLogLevel.Trace) then
+      WlLog(TWlLogLevel.Trace, 'button %x state %d time %u at %.1f,%.1f (last press %u)', [AButton, AState, ATime,
+          D.FPointerPos.X, D.FPointerPos.Y, D.FLastClickTime]);
+    if (W <> nil) and D.FPointerOnDeco then
     begin
-      State := State or WL_STATE_DOUBLE;
-      D.FLastClickButton := 0;
+      if AState = WL_POINTER_BUTTON_STATE_PRESSED then
+        W.DecoPointer(TWlPointerEvent.Down, D.FPointerPos.X, D.FPointerPos.Y, Bit, ASerial)
+      else
+        W.DecoPointer(TWlPointerEvent.Up, D.FPointerPos.X, D.FPointerPos.Y, Bit, ASerial);
+      Exit;
+    end;
+    if AState = WL_POINTER_BUTTON_STATE_PRESSED then
+    begin
+      D.FLastInputWindow := W;
+      D.FButtons := D.FButtons or Bit;
+      D.FDragPressWindow := W;
+      D.FDragPressSerial := ASerial;
+      State := D.FModState or Bit;
+      if (D.FLastClickButton = Bit) and (D.FLastClickWindow = W) and (ATime - D.FLastClickTime <= CDoubleClickMs) and
+        (Abs(D.FLastClickPos.X - D.FPointerPos.X) <= CDoubleClickDistance) and
+        (Abs(D.FLastClickPos.Y - D.FPointerPos.Y) <= CDoubleClickDistance) then
+      begin
+        State := State or WL_STATE_DOUBLE;
+        D.FLastClickButton := 0;
+      end
+      else
+      begin
+        D.FLastClickButton := Bit;
+        D.FLastClickTime := ATime;
+        D.FLastClickPos := D.FPointerPos;
+        D.FLastClickWindow := W;
+      end;
+      if W <> nil then
+        W.DoPointer(TWlPointerEvent.Down, D.FPointerPos.X, D.FPointerPos.Y, State, 0);
     end
     else
     begin
-      D.FLastClickButton := Bit;
-      D.FLastClickTime := ATime;
-      D.FLastClickPos := D.FPointerPos;
-      D.FLastClickWindow := W;
+      D.FButtons := D.FButtons and not Bit;
+      if D.FButtons = 0 then
+      begin
+        D.FDragPressWindow := nil;
+        D.FDragPressSerial := 0;
+      end;
+      if W <> nil then
+        W.DoPointer(TWlPointerEvent.Up, D.FPointerPos.X, D.FPointerPos.Y, D.FModState or Bit, 0);
     end;
-    if W <> nil then
-      W.DoPointer(TWlPointerEvent.Down, D.FPointerPos.X, D.FPointerPos.Y, State, 0);
-  end
-  else
-  begin
-    D.FButtons := D.FButtons and not Bit;
-    if D.FButtons = 0 then
-    begin
-      D.FDragPressWindow := nil;
-      D.FDragPressSerial := 0;
-    end;
-    if W <> nil then
-      W.DoPointer(TWlPointerEvent.Up, D.FPointerPos.X, D.FPointerPos.Y, D.FModState or Bit, 0);
+  finally
+    D.FPopupInputWindow := PreviousWindow;
+    D.FPopupInputSerial := PreviousSerial;
   end;
 end;
 
@@ -1332,6 +1353,8 @@ begin
   D := TWlDisplay(AData);
   D.FKeyboardWindow := D.WindowFromSurface(ASurface);
   D.FLastInputSerial := ASerial;
+  if D.FTextInput <> nil then
+    D.FTextInput.KeyboardFocus(ASurface);
 end;
 
 procedure KeyboardLeave(AData: Pointer; AWlKeyboard: Pwl_keyboard; ASerial: UInt32; ASurface: Pwl_surface); cdecl;
@@ -1341,15 +1364,35 @@ begin
   D := TWlDisplay(AData);
   D.StopKeyRepeat;
   D.FKeyboardWindow := nil;
+  if D.FTextInput <> nil then
+    D.FTextInput.KeyboardFocus(nil);
 end;
 
 procedure KeyboardKey(AData: Pointer; AWlKeyboard: Pwl_keyboard; ASerial, ATime, AKey, AState: UInt32); cdecl;
 var
   D: TWlDisplay;
+  PreviousWindow: TWlWindow;
+  PreviousSerial: UInt32;
 begin
   D := TWlDisplay(AData);
   D.FLastInputSerial := ASerial;
-  D.HandleKey(AKey, AState = WL_KEYBOARD_KEY_STATE_PRESSED);
+  if D.FOwnLocal then
+    D.ClipboardWriteFormats(D.FOwnClipboard);
+  PreviousWindow := D.FPopupInputWindow;
+  PreviousSerial := D.FPopupInputSerial;
+  D.FPopupInputWindow := nil;
+  D.FPopupInputSerial := 0;
+  if AState = WL_KEYBOARD_KEY_STATE_PRESSED then
+  begin
+    D.FPopupInputWindow := D.FKeyboardWindow;
+    D.FPopupInputSerial := ASerial;
+  end;
+  try
+    D.HandleKey(AKey, AState = WL_KEYBOARD_KEY_STATE_PRESSED);
+  finally
+    D.FPopupInputWindow := PreviousWindow;
+    D.FPopupInputSerial := PreviousSerial;
+  end;
 end;
 
 procedure KeyboardModifiers(AData: Pointer; AWlKeyboard: Pwl_keyboard; ASerial, AModsDepressed, AModsLatched, AModsLocked, AGroup: UInt32); cdecl;
@@ -1436,16 +1479,29 @@ begin
     D.UpdateDrag;
     Exit;
   end;
-  if D.FDragOffer.HasMimeType(DragUriMime) then
-    D.FDragMime := DragUriMime
-  else
+  for M in FireLinuxDragMimePreferences do
+    if D.FDragOffer.HasMimeType(M) then
+    begin
+      D.FDragMime := M;
+      Break;
+    end;
+  if (D.FDragMime = '') and D.FDragOffer.HasMimeType(DragUriMime) then
+    D.FDragMime := DragUriMime;
+  if D.FDragMime = '' then
     for M in [DragTextMime, 'text/plain', 'UTF8_STRING', 'TEXT', 'STRING'] do
       if D.FDragOffer.HasMimeType(M) then
       begin
         D.FDragMime := M;
         Break;
       end;
-  // Fetch before drop so OnDragOver can inspect the actual text or file names.
+  if D.FDragMime = '' then
+    for M in D.FDragOffer.MimeTypes do
+      if IsDragMimeType(M) then
+      begin
+        D.FDragMime := M;
+        Break;
+      end;
+  // Fetch before drop so OnDragOver can inspect the payload.
   if (D.FDragMime = '') or (pipe2(@Fds[0], O_CLOEXEC or EFD_NONBLOCK) <> 0) then
   begin
     wl_data_offer_accept(AId, ASerial, nil);
@@ -1507,9 +1563,6 @@ begin
     D.FOffers.Remove(D.FSelection.FOffer);
   end;
   D.FSelection := O;
-  // A selection of the seat replaces the process-local clipboard used while there was no seat.
-  if O <> nil then
-    D.FOwnLocal := False;
 end;
 
 const
@@ -1525,18 +1578,31 @@ var
   D: TWlDisplay;
   Bytes: UTF8String;
   Mime: string;
+  Index: Integer;
+  Format: TFireLinuxDragMime;
 begin
   D := TWlDisplay(AData);
   Mime := Utf8ToStr(AMimeType);
   Bytes := '';
   if AWlDataSource = D.FOwnSource then
-    Bytes := D.FOwnText
+  begin
+    Index := FindClipboardItem(D.FOwnClipboard, Mime);
+    if Index >= 0 then
+      SetString(Bytes, PAnsiChar(D.FOwnClipboard[Index].Bytes), Length(D.FOwnClipboard[Index].Bytes));
+  end
   else if AWlDataSource = D.FDragSource then
   begin
-    if Mime = DragUriMime then
+    if (Mime = DragUriMime) and (D.FDragSourceUris <> '') then
       Bytes := D.FDragSourceUris
-    else if (Mime = DragTextMime) or (Mime = 'text/plain') then
-      Bytes := D.FDragSourceText;
+    else if ((Mime = DragTextMime) or (Mime = 'text/plain')) and (D.FDragSourceText <> '') then
+      Bytes := D.FDragSourceText
+    else
+      for Format in D.FDragSourceData.Custom.Formats do
+        if Format.MimeType = Mime then
+        begin
+          SetString(Bytes, PAnsiChar(Format.Bytes), Length(Format.Bytes));
+          Break;
+        end;
   end;
   D.QueueDataWrite(AFd, Bytes);
 end;
@@ -1554,7 +1620,7 @@ begin
   if D.FOwnSource = AWlDataSource then
   begin
     D.FOwnSource := nil;
-    D.FOwnText := '';
+    D.FOwnClipboard := nil;
   end;
   wl_data_source_destroy(AWlDataSource);
 end;
@@ -2601,44 +2667,88 @@ end;
 
 {$ENDREGION}
 
-procedure TWlWindow.CreatePopupRole;
+function TWlWindow.PopupPositioner(const X, Y: Single; Width, Height: Integer): Pxdg_positioner;
 var
-  Positioner: Pxdg_positioner;
   RelX, RelY, AX, AY: Integer;
   PIns: TRect;
 begin
-  Positioner := xdg_wm_base_create_positioner(FDisplay.FWmBase);
-  xdg_positioner_set_size(Positioner, Max(1, FWidth), Max(1, FHeight));
-  // Relative to the parent's window geometry, which starts at its decorations.
+  Result := xdg_wm_base_create_positioner(FDisplay.FWmBase);
+  xdg_positioner_set_size(Result, Max(1, Width), Max(1, Height));
+  if xdg_positioner_get_version(Result) >= XDG_POSITIONER_SET_REACTIVE_SINCE_VERSION then
+    xdg_positioner_set_reactive(Result);
+  // The anchor point stays inside the parent geometry; the rest of the distance is an offset.
   PIns := FParent.DecorationInsets;
-  RelX := Round(FOrigin.X - FParent.FOrigin.X) + PIns.Left;
-  RelY := Round(FOrigin.Y - FParent.FOrigin.Y) + PIns.Top;
+  RelX := Round(X - FParent.FOrigin.X) + PIns.Left;
+  RelY := Round(Y - FParent.FOrigin.Y) + PIns.Top;
   FPopupAskX := RelX;
   FPopupAskY := RelY;
-  // The anchor point stays inside the parent; the rest of the distance is an offset.
   AX := EnsureRange(RelX, 0, Max(0, FParent.FWidth + PIns.Left + PIns.Right - 1));
   AY := EnsureRange(RelY, 0, Max(0, FParent.FHeight + PIns.Top + PIns.Bottom - 1));
-  xdg_positioner_set_anchor_rect(Positioner, AX, AY, 1, 1);
-  xdg_positioner_set_anchor(Positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
-  xdg_positioner_set_gravity(Positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
-  xdg_positioner_set_offset(Positioner, RelX - AX, RelY - AY);
-  xdg_positioner_set_constraint_adjustment(Positioner, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X or
+  xdg_positioner_set_anchor_rect(Result, AX, AY, 1, 1);
+  xdg_positioner_set_anchor(Result, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+  xdg_positioner_set_gravity(Result, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+  xdg_positioner_set_offset(Result, RelX - AX, RelY - AY);
+  xdg_positioner_set_constraint_adjustment(Result, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X or
     XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
+end;
+
+procedure TWlWindow.CreatePopupRole;
+var
+  Positioner: Pxdg_positioner;
+begin
+  Positioner := PopupPositioner(FOrigin.X, FOrigin.Y, FWidth, FHeight);
   FXdgSurface := xdg_wm_base_get_xdg_surface(FDisplay.FWmBase, FSurface);
   xdg_surface_add_listener(FXdgSurface, @CXdgSurfaceListener, Self);
   FPopup := xdg_surface_get_popup(FXdgSurface, FParent.FXdgSurface, Positioner);
   xdg_popup_add_listener(FPopup, @CPopupListener, Self);
   xdg_positioner_destroy(Positioner);
+  // A serial belongs to the input callback that opened this popup. Delayed popups have no grab.
+  if (FDisplay.FSeat <> nil) and (FDisplay.FPopupInputWindow = FParent) and
+    (FDisplay.FPopupInputSerial <> 0) and (FDisplay.FDragSource = nil) and
+    (((FDisplay.FGrabPopup = nil) and (FParent.FToplevel <> nil)) or
+    ((FDisplay.FGrabPopup = FParent) and FParent.FPopupGrabbed)) then
+  begin
+    xdg_popup_grab(FPopup, FDisplay.FSeat, FDisplay.FPopupInputSerial);
+    FPopupGrabbed := True;
+    FDisplay.FGrabPopup := Self;
+  end;
+end;
+
+procedure TWlWindow.DestroyPopupRole;
+begin
+  if FPopup = nil then
+    Exit;
+  if FDisplay.FGrabPopup = Self then
+  begin
+    FDisplay.FGrabPopup := nil;
+    if (FParent <> nil) and FParent.FPopupGrabbed then
+      FDisplay.FGrabPopup := FParent;
+  end;
+  FPopupGrabbed := False;
+  FPopupGeometryPending := False;
+  xdg_popup_destroy(FPopup);
+  FPopup := nil;
+end;
+
+function TWlWindow.RepositionPopup(const X, Y: Single; Width, Height: Integer): Boolean;
+var
+  Positioner: Pxdg_positioner;
+begin
+  Result := (FPopup <> nil) and FVisible and
+    (xdg_popup_get_version(FPopup) >= XDG_POPUP_REPOSITION_SINCE_VERSION);
+  if not Result then
+    Exit;
+  Positioner := PopupPositioner(X, Y, Width, Height);
+  Inc(FPopupToken);
+  xdg_popup_reposition(FPopup, Positioner, FPopupToken);
+  xdg_positioner_destroy(Positioner);
+  FDisplay.Flush;
 end;
 
 procedure TWlWindow.DestroyRole;
 begin
   DestroyExport;
-  if FPopup <> nil then
-  begin
-    xdg_popup_destroy(FPopup);
-    FPopup := nil;
-  end;
+  DestroyPopupRole;
   if FDecoration <> nil then
   begin
     zxdg_toplevel_decoration_v1_destroy(FDecoration);
@@ -2852,9 +2962,7 @@ begin
   end;
   if FPopup <> nil then
   begin
-    // A popup gets a new xdg_surface/xdg_popup at each show (its position is fixed at creation).
-    xdg_popup_destroy(FPopup);
-    FPopup := nil;
+    DestroyPopupRole;
     xdg_surface_destroy(FXdgSurface);
     FXdgSurface := nil;
   end;
@@ -2874,6 +2982,9 @@ var
   W, H: Integer;
   NewState: TWlWindowState;
   Ins: TRect;
+  Display: TWlDisplay;
+  PopupOrigin: TPointF;
+  PopupMoved, PopupConfigured: Boolean;
 begin
   // An external presenter commits from its own thread at any time, maybe a frame painted before this configure; the
   // compositor checks a maximized or fullscreen toplevel's geometry against the size of the configure acknowledged
@@ -2888,6 +2999,7 @@ begin
   WasConfigured := FConfigured;
   FConfigured := True;
   SizeChanged := False;
+  PopupConfigured := False;
   if FToplevel <> nil then
   begin
     if FPendingMaximized then
@@ -2972,10 +3084,40 @@ begin
     if FrameChanged then
       DoFrameChanged;
   end
-  else if FExternalPresentation and FVisible then
-    // A popup presented by someone else: its viewport's destination.
-    ApplySurfaceState;
-  if not WasConfigured or SizeChanged then
+  else if (FPopup <> nil) and FPopupGeometryPending then
+  begin
+    Display := FDisplay;
+    FPopupGeometryPending := False;
+    PopupConfigured := True;
+    PopupMoved := False;
+    if FParent <> nil then
+    begin
+      Ins := FParent.DecorationInsets;
+      PopupOrigin := FParent.FOrigin + PointF(FPopupGeometry.Left - Ins.Left, FPopupGeometry.Top - Ins.Top);
+      PopupMoved := PopupOrigin <> FOrigin;
+      FOrigin := PopupOrigin;
+    end;
+    W := FPopupGeometry.Width;
+    H := FPopupGeometry.Height;
+    SizeChanged := (W > 0) and (H > 0) and ((W <> FWidth) or (H <> FHeight));
+    if SizeChanged then
+    begin
+      FWidth := W;
+      FHeight := H;
+      FFullDamage := True;
+    end;
+    if FExternalPresentation and FVisible then
+      ApplySurfaceState;
+    if PopupMoved then
+      DoMoved;
+    if not Display.FWindows.Contains(Self) then
+      Exit;
+    if SizeChanged then
+      DoResized;
+    if not Display.FWindows.Contains(Self) then
+      Exit;
+  end;
+  if not WasConfigured or SizeChanged or PopupConfigured then
     InvalidateAll;
 end;
 
@@ -3159,7 +3301,11 @@ var
   Moved: Boolean;
 begin
   Moved := (Abs(AX - FOrigin.X) >= 0.5) or (Abs(AY - FOrigin.Y) >= 0.5);
+  if (Moved or (AWidth <> FWidth) or (AHeight <> FHeight)) and RepositionPopup(AX, AY, AWidth, AHeight) then
+    Exit;
   FOrigin := PointF(AX, AY);
+  if FPopupPending and (FParent <> nil) then
+    FPendingOffset := FOrigin - FParent.FOrigin;
   if Moved and (FPopup <> nil) and FVisible and (AWidth = FWidth) and (AHeight = FHeight) then
   begin
     // xdg_popup (version 1 to 2) cannot move: a new one at the new place.
@@ -3177,6 +3323,8 @@ begin
   W := Max(1, AWidth);
   H := Max(1, AHeight);
   if (W = FWidth) and (H = FHeight) then
+    Exit;
+  if RepositionPopup(FOrigin.X, FOrigin.Y, W, H) then
     Exit;
   if (FToplevel <> nil) and FConfigured and ((FState = TWlWindowState.Maximized) or FFullScreen) then
   begin
@@ -3408,6 +3556,9 @@ begin
   if FTextInputManager <> nil then
     zwp_text_input_manager_v3_destroy(FTextInputManager);
   FTextInputManager := nil;
+  if FTextInputManagerV1 <> nil then
+    wl_proxy_destroy(Pwl_proxy(FTextInputManagerV1));
+  FTextInputManagerV1 := nil;
   FTextState := nil;
   FTextApply := nil;
   FTextCancel := nil;
@@ -3497,9 +3648,28 @@ end;
 
 procedure TWlDisplay.CreateTextInput;
 begin
-  if (FTextInput <> nil) or (FTextInputManager = nil) or (FSeat = nil) then
+  if (FSeat = nil) or ((FTextInputManager = nil) and (FTextInputManagerV1 = nil)) then
     Exit;
-  FTextInput := TWaylandTextInput.Create(FTextInputManager, FSeat);
+  if FTextInput <> nil then
+  begin
+    if not FUsingTextInputV1 or (FTextInputManager = nil) then
+      Exit;
+    FTextInput.ClearTarget;
+    FreeAndNil(FTextInput);
+  end;
+  FUsingTextInputV1 := FTextInputManager = nil;
+  if FUsingTextInputV1 then
+  begin
+    FTextInput := TWaylandTextInput.CreateV1(FTextInputManagerV1, FSeat,
+      procedure(Sym: Cardinal; Pressed: Boolean; Shift: TShiftState)
+      begin
+        ImeKey(Sym, Pressed, Shift);
+      end);
+    if FKeyboardWindow <> nil then
+      FTextInput.KeyboardFocus(FKeyboardWindow.Surface);
+  end
+  else
+    FTextInput := TWaylandTextInput.Create(FTextInputManager, FSeat);
   if FTextInputWindow <> nil then
     FTextInput.SetTarget(FTextInputWindow.Surface, FTextState, FTextApply, FTextCancel);
 end;
@@ -3518,7 +3688,7 @@ begin
   if FTextInput <> nil then
     FTextInput.SetTarget(Window.Surface, State, Apply, Cancel)
   else
-    WlLogOnce('text-input-v3', 'the compositor has no text-input-v3; keyboard/compose input remains available');
+    WlLogOnce('text-input', 'the compositor has no supported text-input protocol; keyboard/compose input remains available');
   if FComposeState <> nil then
     xkb_compose_state_reset(FComposeState);
   Flush;
@@ -3598,6 +3768,11 @@ begin
     FTextInputManagerName := AName;
     FTextInputManager := wl_registry_bind(FRegistry, AName, @zwp_text_input_manager_v3_interface, 1);
   end;
+  if (AInterface = 'zwp_text_input_manager_v1') and (FTextInputManagerV1 = nil) then
+  begin
+    FTextInputManagerV1Name := AName;
+    FTextInputManagerV1 := wl_registry_bind(FRegistry, AName, @zwp_text_input_manager_v1_interface, 1);
+  end;
   CreateTextInput;
   // Globals can come late (WSLg adds the seat when its RDP client connects).
   if (FDataDevice = nil) and (FDataDeviceManager <> nil) and (FSeat <> nil) then
@@ -3612,15 +3787,27 @@ var
   I: Integer;
   W: TWlWindow;
 begin
-  if AName = FTextInputManagerName then
+  if (FTextInputManager <> nil) and (AName = FTextInputManagerName) then
   begin
     if FTextInput <> nil then
       FTextInput.ClearTarget;
     FreeAndNil(FTextInput);
-    if FTextInputManager <> nil then
-      zwp_text_input_manager_v3_destroy(FTextInputManager);
+    zwp_text_input_manager_v3_destroy(FTextInputManager);
     FTextInputManager := nil;
     FTextInputManagerName := 0;
+    CreateTextInput;
+  end;
+  if (FTextInputManagerV1 <> nil) and (AName = FTextInputManagerV1Name) then
+  begin
+    if FUsingTextInputV1 and (FTextInput <> nil) then
+    begin
+      FTextInput.ClearTarget;
+      FreeAndNil(FTextInput);
+    end;
+    wl_proxy_destroy(Pwl_proxy(FTextInputManagerV1));
+    FTextInputManagerV1 := nil;
+    FTextInputManagerV1Name := 0;
+    CreateTextInput;
   end;
   if (FSeat <> nil) and (AName = FSeatName) then
   begin
@@ -4007,12 +4194,19 @@ begin
   if FDragSourceWindow = AWindow then
     CancelDrag;
   FWindows.Remove(AWindow);
+  if FPopupInputWindow = AWindow then
+  begin
+    FPopupInputWindow := nil;
+    FPopupInputSerial := 0;
+  end;
   if FPointerWindow = AWindow then
     FPointerWindow := nil;
   if FKeyboardWindow = AWindow then
   begin
     StopKeyRepeat;
     FKeyboardWindow := nil;
+    if FTextInput <> nil then
+      FTextInput.KeyboardFocus(nil);
   end;
   if FLastInputWindow = AWindow then
     FLastInputWindow := nil;
@@ -4390,6 +4584,51 @@ begin
     Result := Char($D800 + ((AValue - $10000) shr 10)) + Char($DC00 + ((AValue - $10000) and $3FF));
 end;
 
+procedure TWlDisplay.ImeKey(Sym: Cardinal; Pressed: Boolean; Shift: TShiftState);
+var
+  Key: Word;
+  C: Char;
+  U: Cardinal;
+  Text: string;
+  I, Modifiers: Integer;
+  W: TWlWindow;
+begin
+  W := FKeyboardWindow;
+  if (W = nil) or (W <> FTextInputWindow) then
+    Exit;
+  Key := KeyToVirtualKey(Sym, High(UInt32));
+  Modifiers := FModState;
+  if ssShift in Shift then
+    Modifiers := Modifiers or WL_STATE_SHIFT;
+  if ssCtrl in Shift then
+    Modifiers := Modifiers or WL_STATE_CTRL;
+  if ssAlt in Shift then
+    Modifiers := Modifiers or WL_STATE_ALT;
+  if ssCommand in Shift then
+    Modifiers := Modifiers or WL_STATE_SUPER;
+  if not Pressed then
+  begin
+    if Key <> 0 then
+      W.DoKey(TWlKeyEvent.Up, Key, #0, Modifiers);
+    Exit;
+  end;
+  C := #0;
+  if Assigned(xkb_keysym_to_utf32) then
+  begin
+    U := xkb_keysym_to_utf32(Sym);
+    if (U >= 32) and (U <> 127) then
+    begin
+      Text := Utf32ToStr(U);
+      C := Text[1];
+    end;
+  end;
+  if (Key <> 0) or (C <> #0) then
+    W.DoKey(TWlKeyEvent.Down, Key, C, Modifiers);
+  for I := 2 to Length(Text) do
+    if FKeyboardWindow = W then
+      W.DoKey(TWlKeyEvent.Down, 0, Text[I], Modifiers);
+end;
+
 procedure TWlDisplay.DeliverKeyDown(const AKey: UInt32);
 var
   W: TWlWindow;
@@ -4506,24 +4745,6 @@ end;
 
 {$REGION 'Clipboard'}
 
-const
-  CTextMimeTypes: array[0..4] of string = ('text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'TEXT',
-    'STRING');
-
-function TWlDisplay.ClipboardHasText: Boolean;
-var
-  M: string;
-begin
-  if (FOwnSource <> nil) or FOwnLocal then
-    Exit(True);
-  if FSelection = nil then
-    Exit(False);
-  for M in CTextMimeTypes do
-    if FSelection.HasMimeType(M) then
-      Exit(True);
-  Result := False;
-end;
-
 function TWlDisplay.ReadOffer(const AOffer: TWlDataOffer; const AMimeType: string; out AData: TBytes): Boolean;
 var
   Fds: array[0..1] of Integer;
@@ -4571,12 +4792,18 @@ begin
           Continue;
         Exit;
       end;
-      SetLength(AData, Len + N);
+      if Len + N > ClipboardMaxBytes then
+        Exit;
+      if Len + N > Length(AData) then
+        SetLength(AData, Min(ClipboardMaxBytes, Max(Len + N, Length(AData) * 2)));
       Move(Chunk[0], AData[Len], N);
       Inc(Len, N);
     end;
+    SetLength(AData, Len);
     Result := True;
   finally
+    if not Result then
+      AData := nil;
     CloseFd(Fds[0]);
   end;
 end;
@@ -4688,18 +4915,27 @@ begin
   if not Complete then
     Exit;
   CloseFd(FDragReadFd);
-  try
-    if (FDragMime = 'STRING') or (FDragMime = 'TEXT') then
-      FDragData.Text := TEncoding.ANSI.GetString(FDragReadBytes)
-    else
-      FDragData.Text := TEncoding.UTF8.GetString(FDragReadBytes);
-  except
-    on E: EEncodingError do
-    begin
-      WlLog(TWlLogLevel.Warning, 'invalid text encoding in drag data');
-      ClearDragOffer(True);
-      Exit;
+  if (FDragMime = DragUriMime) or (FDragMime = DragTextMime) or (FDragMime = 'text/plain') or
+    (FDragMime = 'UTF8_STRING') or (FDragMime = 'TEXT') or (FDragMime = 'STRING') then
+  begin
+    try
+      if (FDragMime = 'STRING') or (FDragMime = 'TEXT') then
+        FDragData.Text := TEncoding.ANSI.GetString(FDragReadBytes)
+      else
+        FDragData.Text := TEncoding.UTF8.GetString(FDragReadBytes);
+    except
+      on E: EEncodingError do
+      begin
+        WlLog(TWlLogLevel.Warning, 'invalid text encoding in drag data');
+        ClearDragOffer(True);
+        Exit;
+      end;
     end;
+  end
+  else
+  begin
+    FDragData.Received.MimeType := FDragMime;
+    FDragData.Received.Bytes := FDragReadBytes;
   end;
   FDragReadBytes := nil;
   if FDragMime = DragUriMime then
@@ -4829,6 +5065,13 @@ begin
 end;
 
 function TWlDisplay.BeginDrag(Window: TWlWindow; const Data: TWlDragData; const OnEnd: TProc<TWlDragOperation>; const Image: TWlDragImage): Boolean;
+var
+  Format: TFireLinuxDragMime;
+  Mime: string;
+  Offered: TList<string>;
+  Actions: UInt32;
+  Accepted: TArray<TFireLinuxDragMime>;
+  Saved: TFireLinuxDragMime;
 begin
   Result := False;
   if (FDataDevice = nil) or (FDragSource <> nil) or (Window = nil) or (FDragPressWindow <> Window) or
@@ -4844,6 +5087,19 @@ begin
     Move(Image.Pixels[0], FDragIconBuffer.Data^, Length(Image.Pixels) * SizeOf(Cardinal));
     FDragIconSurface := wl_compositor_create_surface(FCompositor);
   end;
+  Actions := 0;
+  if Data.Custom.Actions = [] then
+    Actions := WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY or WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+  else
+  begin
+    if TFireLinuxDragAction.Copy in Data.Custom.Actions then
+      Actions := Actions or WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    if TFireLinuxDragAction.Move in Data.Custom.Actions then
+      Actions := Actions or WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+  end;
+  if (Actions = 0) or ((wl_data_device_get_version(FDataDevice) < 3) and
+    (Actions and WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY = 0)) then
+    Exit(False);
   FDragSourceUris := DragFilesToUriList(Data.Files);
   FDragSourceText := UTF8String(Data.Text);
   FDragInternalMime := UTF8String('application/x-firelinux-' + IntToStr(getpid) + '-' + IntToHex(NativeUInt(Self), 16));
@@ -4857,10 +5113,34 @@ begin
     wl_data_source_offer(FDragSource, PAnsiChar(UTF8String(DragTextMime)));
     wl_data_source_offer(FDragSource, 'text/plain');
   end;
+  Offered := TList<string>.Create;
+  try
+    if FDragSourceUris <> '' then
+      Offered.Add(DragUriMime);
+    if FDragSourceText <> '' then
+    begin
+      Offered.Add(DragTextMime);
+      Offered.Add('text/plain');
+    end;
+    for Format in Data.Custom.Formats do
+    begin
+      Mime := Format.MimeType;
+      if not IsDragMimeType(Mime) or (Length(Format.Bytes) > MaxDragBytes) or Offered.Contains(Mime) then
+        Continue;
+      Saved.MimeType := Mime;
+      Saved.Bytes := Copy(Format.Bytes);
+      Accepted := Accepted + [Saved];
+      Offered.Add(Mime);
+      wl_data_source_offer(FDragSource, PAnsiChar(UTF8String(Mime)));
+    end;
+  finally
+    Offered.Free;
+  end;
   if wl_data_source_get_version(FDragSource) >= 3 then
-    wl_data_source_set_actions(FDragSource, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY or WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
+    wl_data_source_set_actions(FDragSource, Actions);
   FDragSourceWindow := Window;
   FDragSourceData := Data;
+  FDragSourceData.Custom.Formats := Accepted;
   FDragSourceAction := 0;
   FDragEnd := OnEnd;
   wl_data_device_start_drag(FDataDevice, FDragSource, Window.Surface, FDragIconSurface, FDragPressSerial);
@@ -4924,52 +5204,52 @@ begin
     EndDrag(TWlDragOperation.None);
 end;
 
-function TWlDisplay.ClipboardGetText: string;
-var
-  M: string;
-  Data: TBytes;
+function TWlDisplay.ClipboardHasFormat(const Mime: string): Boolean;
 begin
   if (FOwnSource <> nil) or FOwnLocal then
-    Exit(UTF8ToString(FOwnText));
-  Result := '';
-  if FSelection = nil then
-    Exit;
-  for M in CTextMimeTypes do
-    if FSelection.HasMimeType(M) then
-    begin
-      if ReadOffer(FSelection, M, Data) then
-      begin
-        if (M = 'STRING') or (M = 'TEXT') then
-          Result := TEncoding.ANSI.GetString(Data)
-        else
-          Result := TEncoding.UTF8.GetString(Data);
-      end;
-      Exit;
-    end;
+    Exit(FindClipboardItem(FOwnClipboard, Mime) >= 0);
+  Result := (FSelection <> nil) and FSelection.HasMimeType(Mime);
 end;
 
-procedure TWlDisplay.ClipboardSetText(const AText: string);
+function TWlDisplay.ClipboardReadFormat(const Mime: string; out Bytes: TBytes): Boolean;
+var
+  Index: Integer;
+begin
+  Bytes := nil;
+  if (FOwnSource <> nil) or FOwnLocal then
+  begin
+    Index := FindClipboardItem(FOwnClipboard, Mime);
+    if Index < 0 then
+      Exit(False);
+    Bytes := FOwnClipboard[Index].Bytes;
+    Exit(True);
+  end;
+  Result := (FSelection <> nil) and FSelection.HasMimeType(Mime) and ReadOffer(FSelection, Mime, Bytes);
+end;
+
+procedure TWlDisplay.ClipboardWriteFormats(const Items: TClipboardItems);
 var
   Src, Old: Pwl_data_source;
-  M: string;
+  Item: TClipboardItem;
 begin
-  if (FDataDeviceManager = nil) or (FDataDevice = nil) then
+  FOwnClipboard := Items;
+  if (FDataDeviceManager = nil) or (FDataDevice = nil) or (FLastInputSerial = 0) then
   begin
-    // No seat or no data device manager: a clipboard inside the process only.
-    WlLogOnce('clipboard', 'no wl_data_device (no seat?): the clipboard works inside this program only');
     FOwnLocal := True;
-    FOwnText := UTF8String(AText);
+    Exit;
+  end;
+  Src := wl_data_device_manager_create_data_source(FDataDeviceManager);
+  if Src = nil then
+  begin
+    FOwnLocal := True;
     Exit;
   end;
   FOwnLocal := False;
-  WlLog(TWlLogLevel.Debug, 'clipboard: set %d characters (serial %d)', [Length(AText), FLastInputSerial]);
-  Src := wl_data_device_manager_create_data_source(FDataDeviceManager);
   wl_data_source_add_listener(Src, @CDataSourceListener, Self);
-  for M in CTextMimeTypes do
-    wl_data_source_offer(Src, PAnsiChar(UTF8String(M)));
+  for Item in Items do
+    wl_data_source_offer(Src, PAnsiChar(UTF8String(Item.Mime)));
   Old := FOwnSource;
   FOwnSource := Src;
-  FOwnText := UTF8String(AText);
   wl_data_device_set_selection(FDataDevice, Src, FLastInputSerial);
   if Old <> nil then
     wl_data_source_destroy(Old);

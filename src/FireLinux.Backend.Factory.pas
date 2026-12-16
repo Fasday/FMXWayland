@@ -1,5 +1,4 @@
-﻿{ Selects and installs a native backend for FMX on Linux. MIT license, see LICENSE. }
-unit FireLinux.Backend.Factory;
+﻿unit FireLinux.Backend.Factory;
 
 interface
 
@@ -7,6 +6,9 @@ type
   TInstallStubsProc = procedure;
 
 procedure InstallFmuxApi(AInstallStubs: TInstallStubsProc);
+
+var
+  GMode: string;
 
 implementation
 
@@ -24,7 +26,6 @@ type
   TBackendInstaller = procedure;
 
 var
-  GMode: string;
   GInstallStubs: TInstallStubsProc;
   GInitialize: TBackendInitProc;
 

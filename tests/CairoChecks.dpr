@@ -156,9 +156,12 @@ begin
     FmuxGetTextLayoutRect(Layout, Bounds);
     Check((Bounds.Width > 40) and (Bounds.Height > 10), 'Unicode text metrics');
     N := FmuxLayoutMeasureRange(Layout, 0, Text.Length, @Rects[0]);
-    Check(N = 6, 'UTF-16 range length');
-    Check(Rects[3] = Rects[4], 'surrogate pair maps to one glyph');
-    Point := PointF(Rects[5].Left + 0.1, Rects[5].CenterPoint.Y);
+    Check(N = 1, 'Contiguous Unicode glyphs form one line region');
+    Check((FmuxLayoutMeasureRange(Layout, 3, 1, @Rects[0]) = 1) and
+      (FmuxLayoutMeasureRange(Layout, 4, 1, @Rects[1]) = 1) and (Rects[0] = Rects[1]),
+      'Surrogate pair maps to one glyph');
+    Check(FmuxLayoutMeasureRange(Layout, 5, 1, @Rects[0]) = 1, 'UTF-16 range position');
+    Point := PointF(Rects[0].Left + 0.1, Rects[0].CenterPoint.Y);
     Index := FmuxLayoutPositionAtPoint(Layout, @Point);
     Check(Index = 5, 'UTF-8 hit testing returns UTF-16 index');
     N := FmuxLayoutToPath(Layout, nil, 0);
