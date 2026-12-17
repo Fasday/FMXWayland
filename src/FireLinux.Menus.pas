@@ -1,11 +1,12 @@
-﻿{ FireLinux: TMainMenu rendered by the client on Wayland. MIT license. }
+﻿{ FireLinux: TMainMenu rendered by the client on Wayland and X11. MIT license. }
 unit FireLinux.Menus;
 
 interface
 
 uses
-  System.SysUtils, System.Classes, System.UITypes, System.Generics.Collections,
-  FMX.Types, FMX.Controls, FMX.Forms, FMX.Layouts, FMX.Menus;
+  System.SysUtils, System.Classes, System.Types, System.UITypes,
+  System.Generics.Collections, FMX.Types, FMX.Controls, FMX.Forms, FMX.Layouts,
+  FMX.Menus;
 
 type
   // The static view is streamed; menu items are dynamic projections of the application's TMainMenu.
@@ -15,11 +16,11 @@ type
     RefreshTimer: TTimer;
     procedure RefreshTimerTimer(Sender: TObject);
   private
-    FModel: TMainMenu;
+    FModel: TFmxObject;
     FForm: TCommonCustomForm;
     FItems: TDictionary<Pointer, TMenuItem>;
     FRebuild, FUpdating, FDestroying: Boolean;
-    procedure Bind(Form: TCommonCustomForm; Model: TMainMenu);
+    procedure Bind(Form: TCommonCustomForm; Model: TFmxObject);
     procedure Rebuild;
     procedure Sync;
     procedure Unbind(ResetHandles: Boolean);
@@ -37,12 +38,21 @@ procedure InstallWaylandMenuService;
 
 function WaylandMainMenuBar(Model: TMainMenu): TMenuBar;
 
+function HandleMainMenuKey(Form: TCommonCustomForm; Key: Word; KeyChar: Char; Shift: TShiftState): Boolean;
+
+function HandlePopupMenuPress(const ScreenPos: TPointF): Boolean;
+// Compatibility entry point for callers of the original Wayland adapter.
+
 function HandleWaylandMenuKey(Form: TCommonCustomForm; Key: Word; KeyChar: Char; Shift: TShiftState): Boolean;
+
+procedure RefreshLegacyMenu(Form: TCommonCustomForm; Model: TPopupMenu; Rebuild: Boolean);
+
+procedure RemoveLegacyMenu(Model: TPopupMenu);
 
 implementation
 
 uses
-  System.Types, FMX.Platform, FMX.Helpers.Linux, FMX.ActnList;
+  FMX.platform, FMX.Helpers.Linux, FMX.ActnList;
 
 {$R *.fmx}
 
@@ -71,13 +81,16 @@ type
     FLoops: TList<IMenuView>;
     FUpdating: Integer;
     FCleanupQueued: Boolean;
+    FNextPopup: TMenuItem;
+    FKeyboardParent: IMenuView;
+    procedure OpenFromKeyboard(Item: TMenuItem);
+    function SelectItem(const View: IMenuView; Direction: Integer; Edge: Boolean = False): TMenuItem;
     procedure Retire(View: TFireLinuxMainMenuView; ResetHandles: Boolean);
     procedure Forget(View: TFireLinuxMainMenuView);
     procedure QueueCleanup;
     procedure Cleanup;
     function ViewOf(Item: TFmxObject): TFireLinuxMainMenuView;
     function LiveProxy(Item: TMenuItem): Boolean;
-    procedure QueuePopup(Item: TMenuItem);
     function KeyDown(Form: TCommonCustomForm; Key: Word; KeyChar: Char; Shift: TShiftState): Boolean;
   public
     constructor Create(const Original: IFMXMenuService);
@@ -169,6 +182,8 @@ end;
 
 destructor TWaylandMenuItem.Destroy;
 begin
+  if (GServiceObject <> nil) and (GServiceObject.FNextPopup = Self) then
+    GServiceObject.FNextPopup := nil;
   if FSource <> nil then
     FSource.RemoveFreeNotification(Self);
   FSource := nil;
@@ -182,7 +197,7 @@ begin
   FItems := TDictionary<Pointer, TMenuItem>.Create;
 end;
 
-procedure TFireLinuxMainMenuView.Bind(Form: TCommonCustomForm; Model: TMainMenu);
+procedure TFireLinuxMainMenuView.Bind(Form: TCommonCustomForm; Model: TFmxObject);
 begin
   FForm := Form;
   FModel := Model;
@@ -208,6 +223,27 @@ procedure TFireLinuxMainMenuView.SourceRemoved(Source: TMenuItem);
 begin
   FItems.Remove(Source);
   RequestRebuild;
+end;
+
+// Only FireLinux installs handlers on these proxies. Retire the entire
+// subtree before detaching it, including any descendant holding capture.
+procedure DisconnectProxy(Item: TWaylandMenuItem);
+var
+  I: Integer;
+begin
+  if (Item.Root <> nil) and (Item.Root.Captured <> nil) and
+    Item.IsChild(Item.Root.Captured.GetObject) then
+    Item.Root.Captured := nil;
+  Item.OnClick := nil;
+  Item.TagObject := nil;
+  if Item.FSource <> nil then
+    Item.FSource.RemoveFreeNotification(Item);
+  Item.FSource := nil;
+  Item.FView := nil;
+  if (GServiceObject <> nil) and (GServiceObject.FNextPopup = Item) then
+    GServiceObject.FNextPopup := nil;
+  for I := 0 to Item.ItemsCount - 1 do
+    DisconnectProxy(TWaylandMenuItem(Item.Items[I]));
 end;
 
 procedure TFireLinuxMainMenuView.Rebuild;
@@ -246,10 +282,12 @@ begin
   while MenuBar.ItemsCount > 0 do
   begin
     Clone := MenuBar.Items[0];
-    Clone.Free;
+    DisconnectProxy(TWaylandMenuItem(Clone));
+    Clone.Release;
   end;
-  MenuBar.Images := FModel.Images;
-  AddItems(FModel, MenuBar);
+  if FModel is TMainMenu then
+    MenuBar.Images := TMainMenu(FModel).Images;
+  AddItems(FModel as IItemsContainer, MenuBar);
 end;
 
 procedure TFireLinuxMainMenuView.Sync;
@@ -286,7 +324,7 @@ end;
 procedure TFireLinuxMainMenuView.Unbind(ResetHandles: Boolean);
 var
   Source: Pointer;
-  Model: TMainMenu;
+  Model: TFmxObject;
   Clone: TMenuItem;
 begin
   RefreshTimer.Enabled := False;
@@ -308,6 +346,9 @@ begin
       Clone := FItems[Source];
       TMenuItem(Source).RemoveFreeNotification(Clone);
       TWaylandMenuItem(Clone).FSource := nil;
+      TWaylandMenuItem(Clone).FView := nil;
+      Clone.OnClick := nil;
+      Clone.TagObject := nil;
     end;
     FItems.Clear;
   finally
@@ -374,10 +415,13 @@ var
   Loop: IMenuView;
 begin
   Forget(View);
+  if (View.Root <> nil) and (View.Root.Captured <> nil) and View.IsChild(View.Root.Captured.GetObject) then
+    View.Root.Captured := nil;
+  View.RefreshTimer.OnTimer := nil;
   View.Visible := False;
   View.Unbind(ResetHandles);
   if FLoops.Count = 0 then
-    View.Free
+    View.Release
   else
   begin
     // End the nested native/FMХ menu loop first; Popup's finally block still owns the clones.
@@ -414,9 +458,18 @@ begin
   if FLoops.Count <> 0 then
     Exit;
   for View in FRetired.ToArray do
-    View.Free;
+  begin
+    FRetired.Remove(View);
+    View.Release;
+  end;
   for View in FViews.Values.ToArray do
     View.Sync;
+  // A queued task can run during the same event pump as the arrow key.
+  // Switch top-level menus only after the previous popup loop has returned.
+  var Item := FNextPopup;
+  FNextPopup := nil;
+  if (Item <> nil) and LiveProxy(Item) and Item.Visible and Item.Enabled then
+    OpenFromKeyboard(Item);
 end;
 
 function TWaylandMenuService.ViewOf(Item: TFmxObject): TFireLinuxMainMenuView;
@@ -428,26 +481,30 @@ begin
     FViews.TryGetValue(TMenuItem(Item).MainMenu, Result);
 end;
 
+procedure TWaylandMenuService.OpenFromKeyboard(Item: TMenuItem);
+begin
+  // Popup enters a nested event loop. Consume the request only for this
+  // child, so a later mouse-opened menu cannot inherit keyboard selection.
+  FKeyboardParent := Item.View;
+  try
+    Item.Popup;
+  finally
+    FKeyboardParent := nil;
+  end;
+end;
+
 procedure TWaylandMenuService.StartMenuLoop(const AView: IMenuView);
-var
-  I: Integer;
-  Item: TMenuItem;
 begin
   if AView = nil then
     Exit;
   FLoops.Add(AView);
-  if AView.Selected = nil then
-    for I := 0 to AView.GetItemsCount - 1 do
-      if AView.GetItem(I) is TMenuItem then
-      begin
-        Item := TMenuItem(AView.GetItem(I));
-        if Item.Visible and Item.Enabled and not Item.IsSeparator then
-        begin
-          AView.Selected := Item;
-          Break;
-        end;
-      end;
   try
+    if (FKeyboardParent <> nil) and (AView.ParentView = FKeyboardParent) then
+    begin
+      FKeyboardParent := nil;
+      if AView.Selected = nil then
+        SelectItem(AView, 1, True);
+    end;
     // Keep TPlatformLinux's menu stack: it routes keyboard input to nested FMX menus.
     if FOriginal <> nil then
       FOriginal.StartMenuLoop(AView)
@@ -459,6 +516,8 @@ begin
     end;
   finally
     FLoops.Remove(AView);
+    // FMX reuses the items when it builds the next popup view.
+    AView.Selected := nil;
     QueueCleanup;
   end;
 end;
@@ -475,66 +534,78 @@ begin
         Exit(True);
 end;
 
-procedure TWaylandMenuService.QueuePopup(Item: TMenuItem);
+function TWaylandMenuService.SelectItem(const View: IMenuView; Direction: Integer; Edge: Boolean): TMenuItem;
 var
-  Task: TThreadProcedure;
+  I, Start, Count, Index: Integer;
+  Item: TMenuItem;
 begin
-  Task :=
-    procedure
+  Result := nil;
+  Count := View.GetItemsCount;
+  Start := -1;
+  if not Edge then
+    for I := 0 to Count - 1 do
+      if View.GetItem(I) = View.Selected then
+      begin
+        Start := I;
+        Break;
+      end;
+  if Edge or (Start < 0) then
+    if Direction > 0 then
+      Start := -1
+    else
+      Start := Count;
+  for I := 1 to Count do
+  begin
+    Index := (Start + I * Direction + Count * 2) mod Count;
+    if not (View.GetItem(Index) is TMenuItem) then
+      Continue;
+    Item := TMenuItem(View.GetItem(Index));
+    if Item.Visible and Item.Enabled and not Item.IsSeparator then
     begin
-      if (GServiceObject <> Self) or not LiveProxy(Item) then
-        Exit;
-      if Item.Visible and Item.Enabled then
-        Item.Popup;
+      View.Selected := Item;
+      Exit(Item);
     end;
-  TThread.ForceQueue(nil, Task);
+  end;
+end;
+
+procedure ClickMenuCommand(Item: TMenuItem);
+var
+  Handler: TNotifyEvent;
+begin
+  // A command embedded in another item's style can disappear during its
+  // own modal OnClick. TControl.Click reads Action again in its finally
+  // block. Dispatch only plain, actionless style buttons directly.
+  if (Item.ClassType = TMenuItem) and (Item.StyleName <> '') and
+    (Item.ParentMenuItem <> nil) and not Item.AutoCheck and (Item.Action = nil) and
+    Assigned(Item.OnClick) then
+  begin
+    Handler := Item.OnClick;
+    if (Item.View <> nil) and (Item.View.Selected = Item) then
+      Item.View.Selected := nil;
+    Handler(Item);
+  end
+  else
+    TMenuItemAccess(Item).Click;
 end;
 
 function TWaylandMenuService.KeyDown(Form: TCommonCustomForm; Key: Word; KeyChar: Char; Shift: TShiftState): Boolean;
-
-  function Select(View: IMenuView; Direction: Integer; Edge: Boolean = False): TMenuItem;
-  var
-    I, Start, Count, Index: Integer;
-    Item: TMenuItem;
-  begin
-    Result := nil;
-    Count := View.GetItemsCount;
-    Start := -1;
-    if not Edge then
-      for I := 0 to Count - 1 do
-        if View.GetItem(I) = View.Selected then
-        begin
-          Start := I;
-          Break;
-        end;
-    if Edge or (Start < 0) then
-      if Direction > 0 then
-        Start := -1
-      else
-        Start := Count;
-    for I := 1 to Count do
-    begin
-      Index := (Start + I * Direction + Count * 2) mod Count;
-      if not (View.GetItem(Index) is TMenuItem) then
-        Continue;
-      Item := TMenuItem(View.GetItem(Index));
-      if Item.Visible and Item.Enabled and not Item.IsSeparator then
-      begin
-        View.Selected := Item;
-        Exit(Item);
-      end;
-    end;
-  end;
 
   procedure Open(Item: TMenuItem);
   begin
     if Item = nil then
       Exit;
     if Item.ItemsCount > 0 then
-      Item.Popup
+    begin
+      OpenFromKeyboard(Item);
+      // TMenuItem.Popup clears the parent selection as it unwinds. Restore
+      // keyboard focus only if the parent loop and its projected item survived.
+      if (FLoops.Count > 0) and FLoops.Last.Loop and LiveProxy(Item) and
+        (Item.View = FLoops.Last) and Item.Visible and Item.Enabled then
+        FLoops.Last.Selected := Item;
+    end
     else
     begin
-      TMenuItemAccess(Item).Click;
+      ClickMenuCommand(Item);
       for var Loop in FLoops do
         Loop.Loop := False;
     end;
@@ -553,6 +624,16 @@ begin
   BareF10 := (Key = vkF10) and (Shift = []);
   if FLoops.Count = 0 then
   begin
+    // A legacy model is not a form's TMainMenu, so FMX cannot dispatch its shortcuts.
+    if not BareF10 then
+      for Frame in FViews.Values do
+        if (Frame.FForm = Form) and Frame.Visible and (Frame.FModel is TPopupMenu) then
+        begin
+          CommandKey := Key;
+          TPopupMenu(Frame.FModel).DialogKey(CommandKey, Shift);
+          if (Key <> 0) and (CommandKey = 0) then
+            Exit(True);
+        end;
     if not BareF10 and not ((Shift = [ssAlt]) and (KeyChar <> #0)) then
       Exit;
     for Frame in FViews.Values do
@@ -562,7 +643,7 @@ begin
         View := Frame.MenuBar;
         Item := nil;
         if BareF10 then
-          Item := Select(View, 1, True)
+          Item := SelectItem(View, 1, True)
         else
           for I := 0 to View.GetItemsCount - 1 do
           begin
@@ -603,13 +684,20 @@ begin
   end;
   if Shift * [ssCtrl, ssAlt, ssCommand] <> [] then
   begin
-    if View.Selected is TWaylandMenuItem then
+    // A mouse-opened popup can have no selected child yet.
+    Item := View.Selected;
+    if (Item = nil) and (View.ParentView <> nil) then
+      Item := View.ParentView.Selected;
+    if Item is TWaylandMenuItem then
     begin
-      Frame := TWaylandMenuItem(View.Selected).FView;
+      Frame := TWaylandMenuItem(Item).FView;
       if (Frame <> nil) and (Frame.FModel <> nil) then
       begin
         CommandKey := Key;
-        Frame.FModel.DialogKey(CommandKey, Shift);
+        if Frame.FModel is TMainMenu then
+          TMainMenu(Frame.FModel).DialogKey(CommandKey, Shift)
+        else
+          TPopupMenu(Frame.FModel).DialogKey(CommandKey, Shift);
         if CommandKey = 0 then
         begin
           for View in FLoops do
@@ -625,13 +713,13 @@ begin
     vkEscape:
       View.Loop := False;
     vkUp:
-      Select(View, -1);
+      SelectItem(View, -1);
     vkDown:
-      Select(View, 1);
+      SelectItem(View, 1);
     vkHome:
-      Select(View, 1, True);
+      SelectItem(View, 1, True);
     vkEnd:
-      Select(View, -1, True);
+      SelectItem(View, -1, True);
     vkReturn, vkSpace:
       Open(View.Selected);
     vkLeft, vkRight:
@@ -647,10 +735,8 @@ begin
             Direction := 1;
             if Key = vkLeft then
               Direction := -1;
-            Item := Select(Parent, Direction);
+            FNextPopup := SelectItem(Parent, Direction);
             View.Loop := False;
-            if Item <> nil then
-              QueuePopup(Item);
           end
           else if Key = vkLeft then
             View.Loop := False;
@@ -678,12 +764,14 @@ end;
 
 procedure TWaylandMenuService.CreateOSMenu(AForm: TCommonCustomForm; const AMenu: IItemsContainer);
 var
-  Model: TMainMenu;
+  Model: TFmxObject;
   View: TFireLinuxMainMenuView;
 begin
-  if (FUpdating > 0) or (AMenu = nil) or not (AMenu.GetObject is TMainMenu) or (AForm = nil) then
+  if (FUpdating > 0) or (AMenu = nil) or (AForm = nil) then
     Exit;
-  Model := TMainMenu(AMenu.GetObject);
+  Model := AMenu.GetObject;
+  if not ((Model is TMainMenu) or (Model is TPopupMenu)) then
+    Exit;
   if [csLoading, csDestroying, csDesigning] * AForm.ComponentState <> [] then
     Exit;
   if csDestroying in Model.ComponentState then
@@ -758,6 +846,28 @@ begin
   TPlatformServices.Current.AddPlatformService(IFMXMenuService, GService);
 end;
 
+procedure RefreshLegacyMenu(Form: TCommonCustomForm; Model: TPopupMenu; Rebuild: Boolean);
+var
+  View: TFireLinuxMainMenuView;
+begin
+  if (GServiceObject = nil) or (Model = nil) then
+    Exit;
+  if not GServiceObject.FViews.TryGetValue(Model, View) then
+    GServiceObject.CreateOSMenu(Form, Model)
+  else if Rebuild then
+    View.RequestRebuild
+  else
+    View.Sync;
+end;
+
+procedure RemoveLegacyMenu(Model: TPopupMenu);
+var
+  View: TFireLinuxMainMenuView;
+begin
+  if (GServiceObject <> nil) and GServiceObject.FViews.TryGetValue(Model, View) then
+    GServiceObject.Retire(View, False);
+end;
+
 procedure InitializeMenus;
 begin
   if Assigned(GPreviousInit) then
@@ -776,7 +886,52 @@ begin
     Result := View.MenuBar;
 end;
 
+// FMXLinux's FmuxMotion calls CheckMenuClick and then MouseDown on the
+// same popup. A synchronous Click can run ShowModal and free that form
+// before MouseDown. Consume menu commands here, just like keyboard activation.
+function HandlePopupMenuPress(const ScreenPos: TPointF): Boolean;
+var
+  View: IMenuView;
+  Hit: IControl;
+  Item: TMenuItemAccess;
+begin
+  Result := False;
+  if (GServiceObject = nil) or (GServiceObject.FLoops.Count = 0) then
+    Exit;
+  try
+    View := GServiceObject.FLoops.Last;
+    Hit := View.ObjectAtPoint(ScreenPos);
+    if (Hit = nil) or not (Hit.GetObject is TMenuItem) then
+      Exit;
+    Item := TMenuItemAccess(Hit.GetObject);
+    Hit := nil;
+    // Leave submenu tracking and other popup controls to FMX.
+    if Item.ItemsCount > 0 then
+      Exit;
+    Result := True;
+    if not Item.Enabled or Item.IsSeparator then
+      Exit;
+    ClickMenuCommand(Item);
+    // The menu loops own their views until StartMenuLoop returns.
+    // The popup form and the clicked style object may already be gone.
+    while View <> nil do
+    begin
+      View.Loop := False;
+      View.Selected := nil;
+      View := View.ParentView;
+    end;
+  except
+    Result := True;
+    Application.HandleException(nil);
+  end;
+end;
+
 function HandleWaylandMenuKey(Form: TCommonCustomForm; Key: Word; KeyChar: Char; Shift: TShiftState): Boolean;
+begin
+  Result := HandleMainMenuKey(Form, Key, KeyChar, Shift);
+end;
+
+function HandleMainMenuKey(Form: TCommonCustomForm; Key: Word; KeyChar: Char; Shift: TShiftState): Boolean;
 begin
   Result := (GServiceObject <> nil) and GServiceObject.KeyDown(Form, Key, KeyChar, Shift);
 end;

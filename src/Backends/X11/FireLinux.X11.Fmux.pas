@@ -14,10 +14,12 @@ uses
   FMX.Graphics, FMX.Forms, FMX.Platform, FMX.Platform.Linux, FireLinux.X11.Xlib,
   FireLinux.Posix, FireLinux.RasterFrame, FireLinux.Cairo, FireLinux.Keys,
   FireLinux.Xkb, FireLinux.Log, FireLinux.Dialogs, FireLinux.SystemFont,
-  FireLinux.Frame, FireLinux.OpenGL, FMX.Controls, FMX.Text,
+  FireLinux.Frame, FireLinux.OpenGL, FireLinux.Vulkan, FireLinux.Form3D,
+  FireLinux.Menus, FireLinux.LegacyMenus, FMX.Controls, FMX.Text,
   FireLinux.X11.DragDrop, FireLinux.X11.InputMethod, FireLinux.Clipboard,
   FireLinux.Ime, FireLinux.X11.RandR, FireLinux.X11.Touch, FireLinux.Input,
-  System.Messaging, FireLinux.Desktop, FireLinux.X11.Desktop;
+  System.Messaging, FireLinux.Desktop, FireLinux.X11.Desktop,
+  FireLinux.X11.Surface, FireLinux.X11.Present;
 
 type
   TXDragService = class(TInterfacedObject, IFMXDragDropService)
@@ -34,26 +36,40 @@ type
     PopupSerial: UInt64;
     NativeAncestors: TArray<TXID>;
     OriginDirty: Boolean;
+    DeviceOrigin: TPoint;
+    Monitor: Integer;
+    Scale: Single;
     CreateInfo: TFmuxCreateStruct;
     Input: IWindowInput;
     Bounds: TRectF;
-    Visible, Dirty, Painting, FullScreen: Boolean;
+    // Shown is the application's request. A WM can unmap a minimized window.
+    Shown, Visible, Dirty, Painting, FullScreen: Boolean;
+    DirtyRect: TRectF;
     State: TFmuxWindowState;
-    Pixels: TArray<Cardinal>;
+    Surface: IXSurface;
+    Presenter: TXPresenter;
+    Readback: IGLReadback;
+    DirectFailed, DirectFrame: Boolean;
+    ReadbackDue: Int64;
     PixelWidth, PixelHeight, DeviceWidth, DeviceHeight: Integer;
     GC: Pointer;
     Visual: Pointer;
     Depth: Integer;
     Colormap: TXID;
     Transparent, HasAlpha, UseShape: Boolean;
-    Decorated, ManualMaximized: Boolean;
-    RestoreBounds: TRectF;
+    Decorated, ManualMaximized, ManualFullscreen: Boolean;
+    RestoreBounds, BeforeFullscreen: TRectF;
+    MinSize, MaxSize: TPointF;
+    HasSizeHints: Boolean;
     FrameHandle: TWindowHandle;
     FrameListener: IFireLinuxWindowFrameListener;
     Shape: TXRectangles;
+    procedure UpdateSizeHints;
+    function PaintDelay(Now: Int64): Integer;
     function FrameStates: Cardinal;
     procedure NotifyFrame;
-    procedure UpdateShape(const Data: TArray<Cardinal>; Width, Height: Integer);
+    procedure UpdateShape(Data: PCardinal; Width, Height: Integer);
+    procedure InvalidateAll;
     procedure Paint;
     destructor Destroy; override;
   end;
@@ -77,11 +93,12 @@ type
     Deadline: Int64;
   end;
 
-  TXFrameService = class(TInterfacedObject, IFireLinuxWindowFrame)
+  TXFrameService = class(TInterfacedObject, IFireLinuxWindowFrame, IFMXWindowConstraintsService)
   private
     function WindowOf(const Handle: TWindowHandle): TXWindow;
     function StartDrag(const Handle: TWindowHandle; Edges: Cardinal): Boolean;
   public
+    procedure SetConstraints(const AForm: TCommonCustomForm; const AMinWidth, AMinHeight, AMaxWidth, AMaxHeight: Single);
     procedure SetDecorated(const AHandle: TWindowHandle; const AValue: Boolean);
     function GetDecorated(const AHandle: TWindowHandle): Boolean;
     function BeginMove(const AHandle: TWindowHandle): Boolean;
@@ -112,8 +129,8 @@ var
   GScreen: Integer;
   GRandR: TXRandR;
   GTouch: TXTouch;
-  GMonitors: TXMonitors;
-  GScale: Single = 1;
+  GMonitors, GPhysical: TXMonitors;
+  GScales: TArray<Single>;
   GLayoutDirty: Boolean;
   GResources, GWorkAreaAtom, GDesktopAtom: TXID;
   GScreenWidth, GScreenHeight: Cardinal;
@@ -144,7 +161,7 @@ var
   GContext: PXkbContext;
   GComposeTable: PXkbComposeTable;
   GCompose: PXkbComposeState;
-  GLastClickTime: NativeUInt;
+  GLastClickTime, GLastUserTime: NativeUInt;
   GLastClickWindow: TXID;
   GLastClickButton: Cardinal;
   GLastClickPos: TPoint;
@@ -255,36 +272,83 @@ begin
   GOriginsDirty := True;
 end;
 
-function Device(Value: Single): Integer; inline;
+function LogicalPoint(X, Y: Integer; Index: Integer = -1): TPointF;
 begin
-  Result := Round(Value * GScale);
+  if Index < 0 then
+    Index := MonitorForRect(GPhysical, Rect(X, Y, X + 1, Y + 1));
+  Result := PointF(GMonitors[Index].Left + (X - GPhysical[Index].Left) / GScales[Index],
+    GMonitors[Index].Top + (Y - GPhysical[Index].Top) / GScales[Index]);
 end;
 
-function Logical(Value: Integer): Integer; inline;
+function DevicePoint(const P: TPointF; Index: Integer = -1): TPoint;
 begin
-  Result := Round(Value / GScale);
+  if Index < 0 then
+    Index := MonitorForRect(GMonitors, Rect(Floor(P.X), Floor(P.Y), Floor(P.X) + 1, Floor(P.Y) + 1));
+  Result := Point(GPhysical[Index].Left + Round((P.X - GMonitors[Index].Left) * GScales[Index]),
+    GPhysical[Index].Top + Round((P.Y - GMonitors[Index].Top) * GScales[Index]));
 end;
 
-function LogicalRect(const R: TRect): TRect;
+procedure SetLogicalBounds(W: TXWindow; const R: TRectF);
 begin
-  Result := Rect(Logical(R.Left), Logical(R.Top), Logical(R.Right), Logical(R.Bottom));
+  W.Bounds := R;
+  W.Monitor := MonitorForRect(GMonitors, R.Round);
+  W.Scale := GScales[W.Monitor];
+  W.DeviceOrigin := DevicePoint(R.TopLeft, W.Monitor);
+  W.DeviceWidth := Max(1, Round(R.Width * W.Scale));
+  W.DeviceHeight := Max(1, Round(R.Height * W.Scale));
+end;
+
+procedure NotifyGeometry(W: TXWindow; OldScale: Single);
+var
+  ID: TXID;
+  Form: TCommonCustomForm;
+  I: Integer;
+begin
+  ID := W.ID;
+  W.InvalidateAll;
+  if W.Scale <> OldScale then
+    W.UpdateSizeHints;
+  if ID = GIme.Window then
+    GImeSpotDirty := True;
+  if Assigned(W.CreateInfo.BoundsChanged) then
+    W.CreateInfo.BoundsChanged(W.CreateInfo.Data, W.Bounds);
+  if not SameWindow(W, ID) or (OldScale = W.Scale) then
+    Exit;
+  for I := 0 to Screen.FormCount - 1 do
+  begin
+    Form := Screen.Forms[I];
+    if (Pointer(Form) = W.CreateInfo.Data) and (Form.Handle <> nil) then
+    begin
+      try
+        Form.RecreateResources;
+        if SameWindow(W, ID) then
+          TMessageManager.DefaultManager.SendMessage(nil, TScaleChangedMessage.Create(Form));
+      except
+        Application.HandleException(Form);
+      end;
+      Break;
+    end;
+  end;
 end;
 
 procedure SetClientOrigin(W: TXWindow; X, Y: Integer);
 var
   R: TRectF;
+  P: TPoint;
+  OldScale: Single;
 begin
   W.OriginDirty := False;
-  X := Logical(X);
-  Y := Logical(Y);
-  if (W.Bounds.Left = X) and (W.Bounds.Top = Y) then
+  W.DeviceOrigin := Point(X, Y);
+  OldScale := W.Scale;
+  W.Monitor := MonitorForRect(GPhysical, Rect(X, Y, X + W.DeviceWidth, Y + W.DeviceHeight));
+  W.Scale := GScales[W.Monitor];
+  P := LogicalPoint(X, Y, W.Monitor).Round;
+  R := RectF(P.X, P.Y, P.X + Max(1, Round(W.DeviceWidth / W.Scale)),
+    P.Y + Max(1, Round(W.DeviceHeight / W.Scale)));
+  if (W.Bounds = R) and (OldScale = W.Scale) then
     Exit;
-  R := W.Bounds;
-  R.Offset(X - R.Left, Y - R.Top);
-  WlLog(TWlLogLevel.Trace, 'X11 origin $%x: %d,%d', [W.ID, X, Y]);
   W.Bounds := R;
-  if Assigned(W.CreateInfo.BoundsChanged) then
-    W.CreateInfo.BoundsChanged(W.CreateInfo.Data, R);
+  NotifyGeometry(W, OldScale);
 end;
 
 procedure RefreshOrigins;
@@ -456,6 +520,7 @@ begin
   for W in Children do
   begin
     W.Parent := nil;
+    W.Shown := False;
     W.Visible := False;
     W.Input.Leave;
     UngrabPointer(W);
@@ -465,6 +530,8 @@ end;
 
 function HandleXError(Display: Pointer; Error: PXErrorEvent): Integer; cdecl;
 begin
+  if SurfaceError(Display, Error) or PresentError(Display, Error) then
+    Exit(0);
   // A foreign selection requestor may disappear between requests. Do not let Xlib's default handler exit().
   WlLog(TWlLogLevel.Warning, 'X11 error %d, request %d.%d, resource $%x',
     [Error.ErrorCode, Error.RequestCode, Error.MinorCode, Error.ResourceID]);
@@ -475,58 +542,42 @@ procedure LoadLayout;
 var
   Bytes: TBytes;
   Typ: TXID;
-  Format, I: Integer;
+  Format: Integer;
+  Names: TArray<string>;
 begin
   GLayoutDirty := False;
   Bytes := ReadXProperty(GDisplay, GRoot, GResources, Typ, Format);
-  GScale := DesktopScale(TEncoding.ASCII.GetString(Bytes));
-  GMonitors := GRandR.Monitors(GDisplay, GRoot);
-  if Length(GMonitors) = 0 then
-    GMonitors := [Rect(0, 0, GScreenWidth, GScreenHeight)];
-  for I := 0 to High(GMonitors) do
-    GMonitors[I] := LogicalRect(GMonitors[I]);
+  GPhysical := GRandR.Monitors(GDisplay, GRoot, Names);
+  if Length(GPhysical) = 0 then
+    GPhysical := [Rect(0, 0, GScreenWidth, GScreenHeight)];
+  LogicalLayout(GPhysical, Names, DesktopScale(TEncoding.ASCII.GetString(Bytes)), GMonitors, GScales);
 end;
 
 procedure RefreshLayout;
 var
-  OldScale: Single;
   Ref: TXWindowRef;
-  Form: TCommonCustomForm;
   W: TXWindow;
-  R: TRectF;
+  R, Target: TRect;
+  P: TPoint;
 begin
-  OldScale := GScale;
   LoadLayout;
-  Screen.UpdateDisplayInformation;
-  if OldScale = GScale then
-    Exit;
-  GImeSpotDirty := True;
   for Ref in WindowSnapshot do
   begin
     W := Ref.Window;
     if not SameWindow(W, Ref.ID) then
       Continue;
-    // Keep WM geometry in device pixels when desktop DPI changes.
-    R := W.Bounds;
-    R.SetLocation(Round(R.Left * OldScale / GScale), Round(R.Top * OldScale / GScale));
-    R.Width := Max(1, Logical(W.DeviceWidth));
-    R.Height := Max(1, Logical(W.DeviceHeight));
-    W.Bounds := R;
-    W.Dirty := True;
-    if Assigned(W.CreateInfo.BoundsChanged) then
-      W.CreateInfo.BoundsChanged(W.CreateInfo.Data, R);
-    if not SameWindow(W, Ref.ID) then
-      Continue;
-    Form := TCommonCustomForm(W.CreateInfo.Data);
-    if (Form <> nil) and (Form.Handle <> nil) then
-    try
-      Form.RecreateResources;
-      if SameWindow(W, Ref.ID) then
-        TMessageManager.DefaultManager.SendMessage(nil, TScaleChangedMessage.Create(Form));
-    except
-      Application.HandleException(Form);
+    P := W.DeviceOrigin;
+    R := Rect(P.X, P.Y, P.X + W.DeviceWidth, P.Y + W.DeviceHeight);
+    Target := GPhysical[MonitorForRect(GPhysical, R)];
+    if W.Visible and not W.CreateInfo.Popup and TRect.Intersect(R, Target).IsEmpty then
+    begin
+      // An unplugged monitor can leave an unmanaged window completely unreachable.
+      P := Target.TopLeft;
+      XMoveResizeWindow(GDisplay, W.ID, P.X, P.Y, W.DeviceWidth, W.DeviceHeight);
     end;
+    SetClientOrigin(W, P.X, P.Y);
   end;
+  Screen.UpdateDisplayInformation;
 end;
 
 procedure Connect;
@@ -556,6 +607,8 @@ begin
     GResources := Atom('RESOURCE_MANAGER');
     GDesktopAtom := Atom('_NET_CURRENT_DESKTOP');
     GWorkAreaAtom := Atom('_NET_WORKAREA');
+    InitSurfaces(GDisplay);
+    InitPresent(GDisplay);
     InitDesktop(GDisplay, GRoot);
     GRandR.Initialize(GDisplay, GRoot);
     GTouch.Initialize(GDisplay);
@@ -597,8 +650,10 @@ end;
 
 destructor TXWindow.Destroy;
 begin
+  Readback := nil;
   if GDisplay <> nil then
   begin
+    Presenter.Release(GDisplay);
     if GC <> nil then
       XFreeGC(GDisplay, GC);
     if ID <> 0 then
@@ -623,7 +678,8 @@ begin
   Result := False;
 end;
 
-procedure TXWindow.UpdateShape(const Data: TArray<Cardinal>; Width, Height: Integer);
+{$POINTERMATH ON}
+procedure TXWindow.UpdateShape(Data: PCardinal; Width, Height: Integer);
 var
   Rects: TXRectangles;
   Count, X, Y, Start: Integer;
@@ -666,37 +722,44 @@ begin
   Shape := Rects;
 end;
 
+{$POINTERMATH OFF}
+
+function TXWindow.PaintDelay(Now: Int64): Integer;
+begin
+  if not Visible or Painting or Presenter.Busy or (not Dirty and (ReadbackDue = 0)) then
+    Exit(MaxInt);
+  Result := Presenter.PaintDelay(Now);
+  if not Dirty and (ReadbackDue > Now) then
+    Result := Max(Result, Integer(ReadbackDue - Now));
+end;
+
+procedure TXWindow.InvalidateAll;
+begin
+  Dirty := True;
+  DirtyRect := TRectF.Empty;
+end;
+
 procedure TXWindow.Paint;
 var
   WindowID: TXID;
   Frame: TRasterFrame;
   R: TRectF;
   Context: Pointer;
-  Image: PXImage;
-  Data: TArray<Cardinal>;
-  X, Y: Integer;
-  Pixel: Cardinal;
-  NativePixel: NativeUInt;
-
-  function Component(Value: Cardinal; Mask: NativeUInt): NativeUInt;
-  var
-    Shift: Integer;
-  begin
-    Shift := 0;
-    if Mask = 0 then
-      Exit(0);
-    while (Mask and 1) = 0 do
-    begin
-      Inc(Shift);
-      Mask := Mask shr 1;
-    end;
-    Result := ((Value * Mask + 127) div 255) shl Shift;
-  end;
-
+  Buffer: IXSurface;
 begin
-  if not Visible or not Dirty or Painting or not Assigned(CreateInfo.PaintCallback) then
+  var PaintStart := MonotonicMs;
+  if (PaintDelay(PaintStart) <> 0) or not Assigned(CreateInfo.PaintCallback) then
     Exit;
+  R := TRectF.Empty;
+  if Dirty then
+  begin
+    R := RectF(0, 0, Bounds.Width, Bounds.Height);
+    if not DirtyRect.IsEmpty then
+      R := DirtyRect;
+  end;
+  DirtyRect := TRectF.Empty;
   Dirty := False;
+  ReadbackDue := 0;
   WindowID := ID;
   Painting := True;
   try
@@ -704,22 +767,43 @@ begin
     Frame.Width := DeviceWidth;
     Frame.Height := DeviceHeight;
     Frame.Stride := Frame.Width * 4;
-    Frame.Scale := GScale;
+    Frame.Scale := Scale;
+    if not DirectFailed and DirectForm(CreateInfo) then
+    begin
+      Frame.NativeDisplay := GDisplay;
+      Frame.NativeWindow := Pointer(ID);
+      PaintForm3D(Self, CreateInfo, @Frame, R, Readback);
+      if SameWindow(Self, WindowID) then
+      begin
+        DirectFrame := Frame.Drawn;
+        if not Frame.Drawn then
+        begin
+          InvalidateAll;
+          if not Frame.Retry then
+          begin
+            DirectFailed := True;
+            Readback := nil;
+          end;
+        end;
+      end;
+      Exit;
+    end;
+    DirectFrame := False;
     if (PixelWidth <> Frame.Width) or (PixelHeight <> Frame.Height) then
     begin
-      Pixels := nil;
-      SetLength(Pixels, NativeInt(Frame.Width) * Frame.Height);
+      Surface := CreateSurface(GDisplay, Visual, Depth, Frame.Width, Frame.Height);
       PixelWidth := Frame.Width;
       PixelHeight := Frame.Height;
     end;
-    Data := Pixels; // A callback may destroy the window: keep its frame alive until it returns.
+    // A paint callback may destroy the window. Keep its storage alive until it returns.
+    Buffer := Surface;
+    Buffer.BeginPaint;
+    Frame.Bits := Buffer.Bits;
     // This backend paints a whole frame. Do not accumulate premultiplied shadows over the preceding frame.
-    if Transparent then
-      FillChar(Data[0], Length(Data) * SizeOf(Cardinal), 0);
-    Frame.Bits := @Data[0];
-    R := RectF(0, 0, Bounds.Width, Bounds.Height);
-    if not PaintOpenGLForm(Self, CreateInfo, @Frame, R) then
+    if not PaintForm3D(Self, CreateInfo, @Frame, R, Readback) then
     begin
+      if Transparent then
+        FillChar(Frame.Bits^, NativeInt(Frame.Stride) * Frame.Height, 0);
       if IsCairoCanvas then
       begin
         Context := CreateCairoFrame(Frame.Bits, Frame.Width, Frame.Height, Frame.Stride, Frame.Scale);
@@ -733,37 +817,16 @@ begin
       else
         CreateInfo.PaintCallback(CreateInfo.Data, @Frame, PRectFArray(@R), 1);
     end;
-    if not SameWindow(Self, WindowID) or not Frame.Drawn then
+    if not SameWindow(Self, WindowID) then
+      Exit;
+    if Frame.Pending or ((Readback <> nil) and Readback.Pending) then
+      ReadbackDue := MonotonicMs + 1;
+    if not Frame.Drawn then
       Exit;
     Input.DrawHint(@Frame);
-    Image := XCreateImage(GDisplay, Visual, Depth,
-      2, 0, nil, Frame.Width, Frame.Height, 32, 0);
-    if Image = nil then
-      raise Exception.Create('XCreateImage failed');
-    try
-      Image.Data := malloc(NativeUInt(Image.BytesPerLine) * NativeUInt(Frame.Height));
-      if Image.Data = nil then
-        raise EOutOfMemory.Create('X11 frame allocation failed');
-      if (Image.BitsPerPixel = 32) and (Image.ByteOrder = 0) and
-        (Image.RedMask = $FF0000) and (Image.GreenMask = $FF00) and (Image.BlueMask = $FF) then
-        for Y := 0 to Frame.Height - 1 do
-          Move(Data[Y * Frame.Width], (PByte(Image.Data) + NativeInt(Y) * Image.BytesPerLine)^, Frame.Stride)
-      else
-        for Y := 0 to Frame.Height - 1 do
-          for X := 0 to Frame.Width - 1 do
-          begin
-            Pixel := Data[Y * Frame.Width + X];
-            NativePixel := Component((Pixel shr 16) and 255, Image.RedMask) or
-              Component((Pixel shr 8) and 255, Image.GreenMask) or Component(Pixel and 255, Image.BlueMask);
-            if HasAlpha then
-              NativePixel := NativePixel or (Pixel and $FF000000);
-            XPutPixel(Image, X, Y, NativePixel);
-          end;
-      XPutImage(GDisplay, ID, GC, Image, 0, 0, 0, 0, Frame.Width, Frame.Height);
-      UpdateShape(Data, Frame.Width, Frame.Height);
-    finally
-      XDestroyImage(Image); // Xlib owns the malloc-allocated data, never Delphi's frame.
-    end;
+    Presenter.Submit(GDisplay, ID, GC, Buffer, Frame.Width, Frame.Height, Depth, HasAlpha,
+      not CreateInfo.Popup and not Transparent, PaintStart);
+    UpdateShape(Frame.Bits, Frame.Width, Frame.Height);
   finally
     if SameWindow(Self, WindowID) then
       Painting := False;
@@ -840,9 +903,7 @@ end;
 function FrameCapabilities: Cardinal;
 begin
   // Move/resize and maximize have client-side fallbacks for legacy WMs, including Xming's multiwindow WM.
-  Result := FmxwCapMinimize or FmxwCapMaximize;
-  if WMHas('_NET_WM_STATE_FULLSCREEN') then
-    Result := Result or FmxwCapFullscreen;
+  Result := FmxwCapMinimize or FmxwCapMaximize or FmxwCapFullscreen;
   if WMHas('_GTK_SHOW_WINDOW_MENU') then
     Result := Result or FmxwCapWindowMenu;
 end;
@@ -872,7 +933,8 @@ begin
   R.Right := R.Left + Cardinal(Values^);
   Inc(Values);
   R.Bottom := R.Top + Cardinal(Values^);
-  R := TRectF.Create(LogicalRect(R.Round));
+  R := TRectF.Create(LogicalPoint(Round(R.Left), Round(R.Top), Index),
+    LogicalPoint(Round(R.Right), Round(R.Bottom), Index));
   R.Intersect(Result);
   if not R.IsEmpty then
     Result := R;
@@ -1029,7 +1091,7 @@ begin
     end;
     if not W.Visible or not InputAllowed(W) then
       Exit;
-    ScreenPoint := PointF(Point.X / GScale, Point.Y / GScale);
+    ScreenPoint := LogicalPoint(Point.X, Point.Y);
     Operation := TDragOperation.None;
     Form.DragOver(Drag, ScreenPoint, Operation);
     if not SameWindow(W, Window) then
@@ -1131,7 +1193,7 @@ begin
   end;
   if Spot.IsZero then
     Spot := PointF(GImeRect.Left, GImeRect.Bottom);
-  GIme.SetSpot(Point(Device(Spot.X), Device(Spot.Y)));
+  GIme.SetSpot(Point(Round(Spot.X * W.Scale), Round(Spot.Y * W.Scale)));
 end;
 
 procedure ApplyImeFormat(Data: Pointer; Cursor: Integer; const Attributes: TArray<TMarkedTextAttribute>);
@@ -1165,7 +1227,7 @@ begin
       FormatProc := ApplyImeFormat;
   end;
   GImeRect := Rect;
-  GIme.Enter(W.ID, StartProc, ChangedProc, CommitProc, Data, Point(Device(Rect.Left), Device(Rect.Bottom)), FormatProc);
+  GIme.Enter(W.ID, StartProc, ChangedProc, CommitProc, Data, Point(Round(Rect.Left * W.Scale), Round(Rect.Bottom * W.Scale)), FormatProc);
   GImeSpotDirty := True;
   RefreshImeSpot;
   RefreshImeFocus;
@@ -1189,7 +1251,6 @@ var
   WindowID: TXID;
   W, Changed: TXWindow;
   Info: TFmuxCreateStruct;
-  R: TRectF;
   Child, Sym, Typ: TXID;
   X, Y, State, N, Format, Modifier: Integer;
   NewState: TFmuxWindowState;
@@ -1297,7 +1358,9 @@ begin
   // this event, including when a native frame move has not yet been drained from our event queue.
   if (E.Any.Kind in [2, 3, 4, 5, 6]) and (E.Key.SameScreen <> 0) then
   begin
-    SetClientOrigin(W, E.Key.RootX - E.Key.X, E.Key.RootY - E.Key.Y);
+    if W.OriginDirty or (W.DeviceOrigin.X <> E.Key.RootX - E.Key.X) or
+      (W.DeviceOrigin.Y <> E.Key.RootY - E.Key.Y) then
+      SetClientOrigin(W, E.Key.RootX - E.Key.X, E.Key.RootY - E.Key.Y);
     if not SameWindow(W, WindowID) then
       Exit;
   end;
@@ -1306,13 +1369,15 @@ begin
   if (E.Any.Kind in [2, 3]) and W.CreateInfo.Popup and Alive(ActivationWindow(W)) then
     W := ActivationWindow(W);
   WindowID := W.ID;
+  if E.Any.Kind in [2, 4] then
+    GLastUserTime := E.Key.Time;
   if E.Any.Kind in [2, 4, 5, 8] then
     W.Input.Leave;
   if (E.Any.Kind = 4) and (E.Key.KeyCode = 1) then
   begin
     GLeftPressed := True;
     GPressWindow := W;
-    GPressPoint := PointF(E.Key.RootX / GScale, E.Key.RootY / GScale);
+    GPressPoint := LogicalPoint(E.Key.RootX, E.Key.RootY);
     GPressTime := E.Key.Time;
   end;
   if (E.Any.Kind = 5) and (E.Key.KeyCode = 1) then
@@ -1329,11 +1394,13 @@ begin
   Info := W.CreateInfo;
   case E.Any.Kind of
     12:
-      W.Dirty := True; // Expose
+      W.InvalidateAll; // Expose
       19:
       begin
+        if not W.Shown then
+          Exit;
         W.Visible := True;
-        W.Dirty := True;
+        W.InvalidateAll;
         if Ord(W.State) = 1 then
         begin
           if W.ManualMaximized then
@@ -1354,13 +1421,16 @@ begin
     28:
       if E.Prop.Atom = Atom('_NET_WM_STATE') then
       begin
+        if not W.Shown then
+          Exit;
         Bytes := ReadProperty(W.ID, E.Prop.Atom, Typ, Format);
-        if (Typ <> 4) or (Format <> 32) then
+        if (Typ <> 0) and ((Typ <> 4) or (Format <> 32)) then
           Exit;
         MaximizedH := False;
         MaximizedV := False;
         Hidden := False;
-        W.FullScreen := False;
+        var WasFullscreen := W.FullScreen;
+        W.FullScreen := W.ManualFullscreen;
         for N := 0 to Length(Bytes) div SizeOf(TXID) - 1 do
         begin
           StateAtom := PXID(@Bytes[N * SizeOf(TXID)])^;
@@ -1374,20 +1444,22 @@ begin
             Hidden := True;
         end;
         NewState := TFmuxWindowState(0);
-        if Hidden then
+        if Hidden or ((W.State = TFmuxWindowState.Minimized) and not W.Visible) then
           NewState := TFmuxWindowState(1)
         else if (MaximizedH and MaximizedV) or W.ManualMaximized then
           NewState := TFmuxWindowState(2);
-        if W.State <> NewState then
+        if (WasFullscreen <> W.FullScreen) or (W.State <> NewState) then
         begin
+          var StateChanged := W.State <> NewState;
           W.State := NewState;
-          if Assigned(Info.StateChanged) then
+          W.UpdateSizeHints;
+          if StateChanged and Assigned(Info.StateChanged) then
             Info.StateChanged(Info.Data, NewState);
         end;
         if SameWindow(W, WindowID) then
           W.NotifyFrame;
       end
-      else if E.Prop.Atom = Atom('WM_STATE') then
+      else if W.Shown and (E.Prop.Atom = Atom('WM_STATE')) then
       begin
         Bytes := ReadProperty(W.ID, E.Prop.Atom, Typ, Format);
         if (Format <> 32) or (Length(Bytes) < SizeOf(TXID)) then
@@ -1424,21 +1496,10 @@ begin
         WlLog(TWlLogLevel.Trace, 'X11 configure $%x: synthetic %d root %d,%d',
           [W.ID, E.Any.SendEvent, X, Y]);
         if (W.DeviceWidth <> E.Configure.Width) or (W.DeviceHeight <> E.Configure.Height) then
-          W.Dirty := True;
+          W.InvalidateAll;
         W.DeviceWidth := Max(1, E.Configure.Width);
         W.DeviceHeight := Max(1, E.Configure.Height);
-        X := Logical(X);
-        Y := Logical(Y);
-        R := RectF(X, Y, X + Max(1, Logical(W.DeviceWidth)), Y + Max(1, Logical(W.DeviceHeight)));
-        if R <> W.Bounds then
-        begin
-          W.Bounds := R;
-          W.Dirty := True;
-          if WindowID = GIme.Window then
-            GImeSpotDirty := True;
-          if Assigned(Info.BoundsChanged) then
-            Info.BoundsChanged(Info.Data, R);
-        end;
+        SetClientOrigin(W, X, Y);
       end;
     9, 10:
       begin
@@ -1525,8 +1586,6 @@ begin
             else
               Text := Char($D800 + ((Codepoint - $10000) shr 10)) + Char($DC00 + ((Codepoint - $10000) and $3FF));
         end;
-        if (Text <> '') and ((Text[1] < #32) or (Text[1] = #127) or (E.Key.State and (4 or 8) <> 0)) then
-          Text := '';
         State := Modifiers(E.Key.State);
         Modifier := 0;
         case Key of
@@ -1544,6 +1603,18 @@ begin
         else
           State := State and not Modifier;
         GInputState := State;
+        // Menu mnemonics need the layout's character before Alt/Ctrl text is
+        // suppressed for controls. A handled key may run a nested popup loop.
+        if E.Any.Kind = 2 then
+        begin
+          C := #0;
+          if Length(Text) = 1 then
+            C := Text[1];
+          if HandleMainMenuKey(TCommonCustomForm(Info.Data), Key, C, FmuxStateToShiftState(State)) then
+            Exit;
+        end;
+        if (Text <> '') and ((Text[1] < #32) or (Text[1] = #127) or (E.Key.State and (4 or 8) <> 0)) then
+          Text := '';
         if Text = '' then
           Info.Key(Info.Data, TFmuxKeyKind(E.Any.Kind - 2), Key, #0, State)
         else
@@ -1558,7 +1629,7 @@ begin
     4, 5, 6:
       if InputAllowed(W) and Assigned(Info.Motion) then
       begin
-        PointerPos := W.Bounds.TopLeft + PointF(E.Key.X / GScale, E.Key.Y / GScale);
+        PointerPos := W.Bounds.TopLeft + PointF(E.Key.X / W.Scale, E.Key.Y / W.Scale);
         if (E.Any.Kind = 4) and Alive(GPopup) and
           not GPopup.Bounds.Contains(PointerPos) then
         begin
@@ -1609,6 +1680,8 @@ begin
         end;
         if (E.Any.Kind = 6) and (E.Key.State and $1F00 = 0) then
           W.Input.Hover(PointerPos - W.Bounds.TopLeft);
+        if (Kind = TFmuxMotionKind.Down) and Info.Popup and HandlePopupMenuPress(PointerPos) then
+          Exit;
         Info.Motion(Info.Data, Kind, PointerPos.X, PointerPos.Y, State);
       end;
     8:
@@ -1644,12 +1717,13 @@ begin
     W.Input.Cancel
   else
     W.Input.Contact(TFmuxTouchKind(Contact.Phase), Contact.Seq,
-      PointF(Contact.Position.X / GScale, Contact.Position.Y / GScale));
+      PointF(Contact.Position.X / W.Scale, Contact.Position.Y / W.Scale));
 end;
 
 function ProcessEvents(Timeout: Integer): Boolean;
 var
   Contact: TXContact;
+  Feedback: TXPresentEvent;
   Fds: array[0..2] of TPollFd;
   E: TXEvent;
   Value: UInt64;
@@ -1667,8 +1741,7 @@ begin
   for Timer in GTimers.Values do
     Timeout := Min(Timeout, Integer(EnsureRange(Timer.Due - Now, Int64(0), Int64(MaxInt))));
   for W in GWindows do
-    if W.Visible and W.Dirty then
-      Timeout := 0;
+    Timeout := Min(Timeout, W.PaintDelay(Now));
   if (XPending(GDisplay) > 0) or GIme.IBusPending then
     Timeout := 0;
   Fds[0].fd := XConnectionNumber(GDisplay);
@@ -1698,6 +1771,15 @@ begin
   begin
     XNextEvent(GDisplay, @E);
     // Fetch cookies before another XNextEvent (including a nested FMX loop) can expire them.
+    if ReadPresent(GDisplay, E, Feedback) then
+    begin
+      W := FindWindow(Feedback.Window);
+      if W <> nil then
+        W.Presenter.Notify(Feedback);
+      Dec(Budget);
+      Result := True;
+      Continue;
+    end;
     if GTouch.Read(GDisplay, E, Contact) then
     begin
       RefreshOrigins;
@@ -1750,7 +1832,13 @@ begin
   for Ref in WindowSnapshot do
   begin
     W := Ref.Window;
-    if SameWindow(W, Ref.ID) and W.Visible and W.Dirty and not W.Painting then
+    if not SameWindow(W, Ref.ID) then
+      Continue;
+    // Drain queued notifications before declaring a timeout. Repaint even
+    // a static window if the server failed its only PresentPixmap request.
+    if (Budget > 0) and W.Presenter.Expired(Now) then
+      W.InvalidateAll;
+    if W.PaintDelay(Now) = 0 then
     begin
       W.Paint;
       Result := True;
@@ -1764,6 +1852,8 @@ begin
   Connect;
   if not TPlatformServices.Current.SupportsPlatformService(IFMXSystemFontService) then
     TPlatformServices.Current.AddPlatformService(IFMXSystemFontService, TSystemFontService.Create);
+  if not TPlatformServices.Current.SupportsPlatformService(IFMXWindowConstraintsService) then
+    TPlatformServices.Current.AddPlatformService(IFMXWindowConstraintsService, TXFrameService.Create);
   if not TPlatformServices.Current.SupportsPlatformService(IFireLinuxWindowFrame) then
     TPlatformServices.Current.AddPlatformService(IFireLinuxWindowFrame, TXFrameService.Create);
 end;
@@ -2008,9 +2098,8 @@ begin
       Attr.Colormap := W.Colormap;
       Mask := Mask or (1 shl 13);
     end;
-    W.DeviceWidth := Device(W.Bounds.Width);
-    W.DeviceHeight := Device(W.Bounds.Height);
-    W.ID := XCreateWindowNative(GDisplay, GRoot, Device(W.Bounds.Left), Device(W.Bounds.Top),
+    SetLogicalBounds(W, W.Bounds);
+    W.ID := XCreateWindowNative(GDisplay, GRoot, W.DeviceOrigin.X, W.DeviceOrigin.Y,
       W.DeviceWidth, W.DeviceHeight, 0, W.Depth, 1, W.Visual, Mask, @Attr);
     if W.ID = 0 then
       raise Exception.Create('XCreateWindow failed');
@@ -2041,6 +2130,7 @@ begin
     if GCursor <> 0 then
       XDefineCursor(GDisplay, W.ID, GCursor);
     GWindows.Add(W);
+    RegisterMenuWindow(W, Info);
     W.Input := AttachInput(W, Info);
     GTouch.SelectWindow(GDisplay, W.ID);
     if not Info.Popup and Assigned(Info.Drag) then
@@ -2067,6 +2157,7 @@ begin
   if W.Input <> nil then
     W.Input.Detach;
   GWindows.Remove(W); // detach before releasing listener interfaces, which can call platform services
+  UnregisterMenuWindow(W);
   GDnd.WindowGone(W.ID);
   GIme.Leave(W.ID);
   HideOwnedPopups(W);
@@ -2103,6 +2194,46 @@ begin
   GMain := Wnd;
 end;
 
+function HasWindowManager: Boolean;
+begin
+  Result := XGetSelectionOwner(GDisplay, Atom(UTF8String('WM_S' + IntToStr(GScreen)))) <> 0;
+end;
+
+procedure SetInitialStates(W: TXWindow);
+var
+  States: array[0..3] of TXID;
+  Hints: array[0..8] of TXID;
+  Count: Integer;
+begin
+  // The initial iconic state belongs in ICCCM WM_HINTS, not _NET_WM_STATE_HIDDEN.
+  FillChar(Hints, SizeOf(Hints), 0);
+  Hints[0] := 2; // StateHint
+  if W.State = TFmuxWindowState.Minimized then
+    Hints[2] := 3 // IconicState
+  else
+    Hints[2] := 1; // NormalState
+  XChangeProperty(GDisplay, W.ID, Atom('WM_HINTS'), Atom('WM_HINTS'), 32, 0, @Hints[0], Length(Hints));
+  // EWMH initial properties must be in place before MapRequest.
+  Count := 0;
+  if W.CreateInfo.StayOnTop then
+  begin
+    States[Count] := Atom('_NET_WM_STATE_ABOVE');
+    Inc(Count);
+  end;
+  if W.FullScreen and not W.ManualFullscreen then
+  begin
+    States[Count] := Atom('_NET_WM_STATE_FULLSCREEN');
+    Inc(Count);
+  end;
+  if (W.State = TFmuxWindowState.Maximized) and not W.ManualMaximized then
+  begin
+    States[Count] := Atom('_NET_WM_STATE_MAXIMIZED_VERT');
+    States[Count + 1] := Atom('_NET_WM_STATE_MAXIMIZED_HORZ');
+    Inc(Count, 2);
+  end;
+  XChangeProperty(GDisplay, W.ID, Atom('_NET_WM_STATE'), 4, 32, 0, @States[0], Count);
+end;
+
 procedure XShowWindow(Wnd: Pointer; Show: Boolean); cdecl;
 var
   W, Parent: TXWindow;
@@ -2114,6 +2245,23 @@ begin
   WindowID := W.ID;
   WlLog(TWlLogLevel.Trace, 'X11 show: window $%x popup %s visible %s',
     [W.ID, BoolToStr(W.CreateInfo.Popup, True), BoolToStr(Show, True)]);
+  if Show and not W.Shown and not W.CreateInfo.Popup then
+  begin
+    // A form can set constraints before allocating (or recreating) the XID.
+    for var I := 0 to Screen.FormCount - 1 do
+      if Pointer(Screen.Forms[I]) = W.CreateInfo.Data then
+      begin
+        with Screen.Forms[I].Constraints do
+        begin
+          W.MinSize := PointF(MinWidth, MinHeight);
+          W.MaxSize := PointF(MaxWidth, MaxHeight);
+        end;
+        Break;
+      end;
+    W.UpdateSizeHints;
+    SetInitialStates(W);
+  end;
+  W.Shown := Show;
   W.Visible := Show;
   if not Show then
   begin
@@ -2123,6 +2271,12 @@ begin
   end;
   if Show then
   begin
+    if (W.State = TFmuxWindowState.Minimized) and not HasWindowManager then
+    begin
+      W.Visible := False;
+      XFlush(GDisplay);
+      Exit;
+    end;
     Parent := GFocus;
     if (Parent = nil) and (GModal.Count > 0) then
       Parent := GModal.Last;
@@ -2136,7 +2290,7 @@ begin
       XSetTransientForHint(GDisplay, W.ID, Parent.ID);
     end;
     XMapRaised(GDisplay, W.ID);
-    W.Dirty := True;
+    W.InvalidateAll;
     if W.CreateInfo.Popup then
     begin
       GPopup := W;
@@ -2183,13 +2337,12 @@ begin
     Exit;
   WlLog(TWlLogLevel.Trace, 'X11 set bounds $%x: %.0f,%.0f %.0fx%.0f',
     [W.ID, R.Left, R.Top, R.Width, R.Height]);
-  W.Bounds := R;
-  W.Dirty := True;
-  W.DeviceWidth := Device(R.Width);
-  W.DeviceHeight := Device(R.Height);
-  XMoveResizeWindow(GDisplay, W.ID, Device(R.Left), Device(R.Top), W.DeviceWidth, W.DeviceHeight);
-  if Assigned(W.CreateInfo.BoundsChanged) then
-    W.CreateInfo.BoundsChanged(W.CreateInfo.Data, R);
+  var OldScale := W.Scale;
+  SetLogicalBounds(W, R);
+  if W.CreateInfo.BorderStyle in [TFmuxBorderStyle.Single, TFmuxBorderStyle.ToolWindow] then
+    W.UpdateSizeHints;
+  XMoveResizeWindow(GDisplay, W.ID, W.DeviceOrigin.X, W.DeviceOrigin.Y, W.DeviceWidth, W.DeviceHeight);
+  NotifyGeometry(W, OldScale);
 end;
 
 procedure XGetClientSize(Wnd: Pointer; var R: TPointF); cdecl;
@@ -2212,8 +2365,24 @@ end;
 
 procedure XInvalidateRect(Wnd: Pointer; R: TRectF); cdecl;
 begin
-  if Alive(Wnd) then
-    TXWindow(Wnd).Dirty := True;
+  if not Alive(Wnd) then
+    Exit;
+  var W := TXWindow(Wnd);
+  // A full redraw (including Expose or resize) dominates pending damage.
+  // Keep the existing raster and Form3D callbacks on whole frames.
+  if not W.CreateInfo.OpenGL or not (TObject(W.CreateInfo.Data) is TCustomForm) or R.IsEmpty then
+  begin
+    W.InvalidateAll;
+    Exit;
+  end;
+  R := TRectF.Intersect(R, RectF(0, 0, W.Bounds.Width, W.Bounds.Height));
+  if R.IsEmpty then
+    Exit;
+  if not W.Dirty then
+    W.DirtyRect := R
+  else if not W.DirtyRect.IsEmpty then
+    W.DirtyRect := TRectF.Union(W.DirtyRect, R);
+  W.Dirty := True;
 end;
 
 procedure XProcessUpdates(Wnd: Pointer); cdecl;
@@ -2239,33 +2408,75 @@ end;
 
 function XWindowScale(Wnd: Pointer): Single; cdecl;
 begin
-  Result := GScale;
+  if Alive(Wnd) then
+    Exit(TXWindow(Wnd).Scale);
+  Connect;
+  Result := GScales[0];
 end;
 
 function XScreenScale: Single; cdecl;
 begin
+  InstallDefault3D;
   Connect;
-  Result := GScale;
+  Result := GScales[0];
 end;
 
 procedure XActivateWindow(Wnd: Pointer); cdecl;
+var
+  W: TXWindow;
+  ActiveID: TXID;
+  Attr: TXWindowAttributes;
 begin
-  if not Alive(Wnd) then
+  W := Wnd;
+  if not Alive(W) or not W.Shown or W.CreateInfo.Popup then
     Exit;
-  WlLog(TWlLogLevel.Trace, 'X11 activate: window $%x popup %s',
-    [TXWindow(Wnd).ID, BoolToStr(TXWindow(Wnd).CreateInfo.Popup, True)]);
-  if TXWindow(Wnd).CreateInfo.Popup then
+  if not InputAllowed(W) then
+    W := GModal.Last;
+  if not Alive(W) or not W.Shown then
     Exit;
-  if (GFocus = TXWindow(Wnd)) or (GActive = TXWindow(Wnd)) then
+  if W.State = TFmuxWindowState.Minimized then
+    XMapRaised(GDisplay, W.ID)
+  else
+    XRaiseWindow(GDisplay, W.ID);
+  if (GActive <> W) or (W.State = TFmuxWindowState.Minimized) then
+  begin
+    ActiveID := 0;
+    if Alive(GActive) then
+      ActiveID := GActive.ID;
+    if WMHas('_NET_ACTIVE_WINDOW') then
+      SendWM(W, '_NET_ACTIVE_WINDOW', 1, GLastUserTime, ActiveID)
+    else if not HasWindowManager and
+      (XGetWindowAttributes(GDisplay, W.ID, Attr) <> 0) and (Attr.MapState = 2) then
+      XSetInputFocus(GDisplay, W.ID, 2, 0); // bare X server, RevertToParent
+  end;
+  XFlush(GDisplay);
+end;
+
+procedure XBringToFront(Wnd: Pointer); cdecl;
+var
+  W: TXWindow;
+begin
+  W := Wnd;
+  if not Alive(W) or not W.Shown or not InputAllowed(W) then
     Exit;
-  XRaiseWindow(GDisplay, TXWindow(Wnd).ID);
-  SendWM(Wnd, '_NET_ACTIVE_WINDOW', 1, 0, 0);
+  if W.CreateInfo.Popup then
+  begin
+    XRaiseWindow(GDisplay, W.ID);
+    XFlush(GDisplay);
+  end
+  else
+    XActivateWindow(W);
 end;
 
 procedure XSendToBack(Wnd: Pointer); cdecl;
+var
+  W: TXWindow;
 begin
-  if Alive(Wnd) then
-    XLowerWindow(GDisplay, TXWindow(Wnd).ID);
+  W := Wnd;
+  if not Alive(W) or not W.Visible or W.CreateInfo.Popup or (GModal.Count <> 0) then
+    Exit;
+  XLowerWindow(GDisplay, W.ID);
+  XFlush(GDisplay);
 end;
 
 procedure XSetWindowState(Wnd: Pointer; State: TFmuxWindowState); cdecl;
@@ -2284,33 +2495,60 @@ begin
     EndFrameDrag;
   if not SameWindow(W, WindowID) then
     Exit;
-  if Ord(State) = 1 then
-    XIconifyWindow(GDisplay, W.ID, GScreen)
+  if State = TFmuxWindowState.Minimized then
+  begin
+    if W.Shown then
+    begin
+      UngrabPointer(W);
+      if HasWindowManager then
+        XIconifyWindow(GDisplay, W.ID, GScreen)
+      else
+      begin
+        W.Visible := False;
+        XUnmapWindow(GDisplay, W.ID);
+      end;
+    end;
+  end
   else
   begin
-    XMapRaised(GDisplay, W.ID);
+    if W.Shown and (W.State = TFmuxWindowState.Minimized) then
+      XMapRaised(GDisplay, W.ID);
     if (Ord(State) = 0) and W.ManualMaximized then
     begin
       Restore := W.RestoreBounds;
       W.ManualMaximized := False;
       W.State := State;
-      XSetWindowRect(W, Restore);
+      if W.ManualFullscreen then
+        W.BeforeFullscreen := Restore
+      else
+        XSetWindowRect(W, Restore);
     end
     else if (Ord(State) = 2) and not (WMHas('_NET_WM_STATE_MAXIMIZED_VERT') and
       WMHas('_NET_WM_STATE_MAXIMIZED_HORZ')) then
     begin
-      W.RestoreBounds := W.Bounds;
+      if not W.ManualMaximized then
+      begin
+        if W.ManualFullscreen then
+          W.RestoreBounds := W.BeforeFullscreen
+        else
+          W.RestoreBounds := W.Bounds;
+      end;
       W.ManualMaximized := True;
       W.State := State;
-      XSetWindowRect(W, ScreenWorkArea(MonitorForRect(GMonitors, W.Bounds.Round)));
+      Restore := ScreenWorkArea(MonitorForRect(GMonitors, W.Bounds.Round));
+      if W.ManualFullscreen then
+        W.BeforeFullscreen := Restore
+      else
+        XSetWindowRect(W, Restore);
     end
-    else
+    else if W.Shown then
       SendWM(W, '_NET_WM_STATE', Ord(Ord(State) = 2), Atom('_NET_WM_STATE_MAXIMIZED_VERT'),
         Atom('_NET_WM_STATE_MAXIMIZED_HORZ'));
   end;
   if not SameWindow(W, WindowID) then
     Exit;
   W.State := State;
+  W.UpdateSizeHints;
   if Assigned(W.CreateInfo.StateChanged) then
     W.CreateInfo.StateChanged(W.CreateInfo.Data, State);
   if SameWindow(W, WindowID) then
@@ -2323,12 +2561,31 @@ begin
 end;
 
 procedure XSetFullScreen(Wnd: Pointer; Value: Boolean); cdecl;
+var
+  W: TXWindow;
+  WindowID: TXID;
 begin
-  if not Alive(Wnd) then
+  W := Wnd;
+  if not Alive(W) or W.CreateInfo.Popup or (W.FullScreen = Value) then
     Exit;
-  TXWindow(Wnd).FullScreen := Value;
-  SendWM(Wnd, '_NET_WM_STATE', Ord(Value), Atom('_NET_WM_STATE_FULLSCREEN'), 0);
-  TXWindow(Wnd).NotifyFrame;
+  WindowID := W.ID;
+  W.FullScreen := Value;
+  W.UpdateSizeHints;
+  if Value and not WMHas('_NET_WM_STATE_FULLSCREEN') then
+  begin
+    W.BeforeFullscreen := W.Bounds;
+    W.ManualFullscreen := True;
+    XSetWindowRect(W, TRectF.Create(GMonitors[MonitorForRect(GMonitors, W.Bounds.Round)]));
+  end
+  else if W.ManualFullscreen then
+  begin
+    W.ManualFullscreen := False;
+    XSetWindowRect(W, W.BeforeFullscreen);
+  end
+  else if W.Shown then
+    SendWM(W, '_NET_WM_STATE', Ord(Value), Atom('_NET_WM_STATE_FULLSCREEN'), 0, 1);
+  if SameWindow(W, WindowID) then
+    W.NotifyFrame;
 end;
 
 procedure XSetCapture(Wnd: Pointer); cdecl;
@@ -2424,7 +2681,7 @@ end;
 function XDisplayFromWindow(Wnd: Pointer): Integer; cdecl;
 begin
   if Alive(Wnd) then
-    Result := MonitorForRect(GMonitors, TXWindow(Wnd).Bounds.Round)
+    Result := Min(TXWindow(Wnd).Monitor, High(GMonitors))
   else
     Result := 0;
 end;
@@ -2439,7 +2696,7 @@ begin
   RX := 0;
   RY := 0;
   XQueryPointer(GDisplay, GRoot, @Root, @Child, @RX, @RY, @X, @Y, @Mask);
-  Result := PointF(RX / GScale, RY / GScale);
+  Result := LogicalPoint(RX, RY);
 end;
 
 function XKeyState: Integer; cdecl;
@@ -2456,8 +2713,10 @@ begin
   if not Alive(Wnd) then
     Exit;
   W := TXWindow(Wnd);
-  if not W.Painting and (Length(W.Pixels) > 0) then
-    Result := CopyFrame(W.PixelWidth, W.PixelHeight, @W.Pixels[0]);
+  if not W.Painting and W.DirectFrame then
+    Exit(CaptureForm3D(W.CreateInfo, W.Readback));
+  if not W.Painting and (W.Surface <> nil) then
+    Result := CopyFrame(W.PixelWidth, W.PixelHeight, W.Surface.Bits);
 end;
 
 function XTakeScreenshot: Pointer; cdecl;
@@ -2514,8 +2773,10 @@ end;
 function XGenMouseMove(X, Y: Single): Boolean; cdecl;
 begin
   Connect;
-  Result := InRange(X, 0, 32767) and InRange(Y, 0, 32767) and
-    SendMotion(Round(X * GScale), Round(Y * GScale));
+  if not InRange(X, -32768, 32767) or not InRange(Y, -32768, 32767) then
+    Exit(False);
+  var P := DevicePoint(PointF(X, Y));
+  Result := InRange(P.X, 0, 32767) and InRange(P.Y, 0, 32767) and SendMotion(P.X, P.Y);
 end;
 
 function XGenMouseDown(Button: Integer): Boolean; cdecl;
@@ -2853,7 +3114,8 @@ begin
   if E.Any.Kind <> 6 then
     Exit;
   WindowID := W.ID;
-  Delta := PointF(E.Key.RootX / GScale, E.Key.RootY / GScale) - GFrameDrag.StartPoint;
+  var Position := LogicalPoint(E.Key.RootX, E.Key.RootY);
+  Delta := Position - GFrameDrag.StartPoint;
   WlLog(TWlLogLevel.Trace, 'X11 frame motion: root %d,%d start %.0f,%.0f delta %.0f,%.0f bounds %.0f,%.0f',
     [E.Key.RootX, E.Key.RootY, GFrameDrag.StartPoint.X, GFrameDrag.StartPoint.Y, Delta.X, Delta.Y,
       GFrameDrag.Bounds.Left, GFrameDrag.Bounds.Top]);
@@ -2868,7 +3130,8 @@ begin
   begin
     Drag := GFrameDrag;
     EndFrameDrag(False);
-    SendWM(W, '_NET_WM_MOVERESIZE', Device(Drag.StartPoint.X), Device(Drag.StartPoint.Y),
+    var Start := DevicePoint(Drag.StartPoint);
+    SendWM(W, '_NET_WM_MOVERESIZE', Start.X, Start.Y,
       ResizeDirection(Drag.Edges), 1, 1);
     XFlush(GDisplay);
     Exit;
@@ -2882,13 +3145,13 @@ begin
       Exit;
     Fraction := EnsureRange((Drag.StartPoint.X - Drag.Bounds.Left) / Max(1.0, Drag.Bounds.Width), 0.0, 1.0);
     R := W.Bounds;
-    R.Offset(E.Key.RootX / GScale - R.Left - R.Width * Fraction,
-      E.Key.RootY / GScale - R.Top - Min(40.0, Drag.StartPoint.Y - Drag.Bounds.Top));
+    R.Offset(Position.X - R.Left - R.Width * Fraction,
+      Position.Y - R.Top - Min(40.0, Drag.StartPoint.Y - Drag.Bounds.Top));
     XSetWindowRect(W, R);
     if not SameWindow(W, WindowID) then
       Exit;
     Drag.Bounds := R;
-    Drag.StartPoint := PointF(E.Key.RootX / GScale, E.Key.RootY / GScale);
+    Drag.StartPoint := Position;
     GFrameDrag := Drag;
     GrabPointer(W, False);
     Exit;
@@ -2944,6 +3207,71 @@ begin
   W := TXWindow(TLinuxWindowHandle(Handle).Window);
   if Alive(W) and not W.CreateInfo.Popup then
     Result := W;
+end;
+
+procedure TXWindow.UpdateSizeHints;
+const
+  PMinSize = 1 shl 4;
+  PMaxSize = 1 shl 5;
+var
+  Hints: array[0..17] of NativeUInt;
+  FixedSize: Boolean;
+begin
+  if CreateInfo.Popup then
+    Exit;
+  // ICCCM WM_SIZE_HINTS has 18 format-32 entries, each an Xlib long.
+  FillChar(Hints, SizeOf(Hints), 0);
+  FixedSize := CreateInfo.BorderStyle in [TFmuxBorderStyle.Single, TFmuxBorderStyle.ToolWindow];
+  if not FullScreen and (State <> TFmuxWindowState.Maximized) then
+  begin
+    if FixedSize then
+    begin
+      Hints[0] := PMinSize or PMaxSize;
+      Hints[5] := DeviceWidth;
+      Hints[6] := DeviceHeight;
+      Hints[7] := DeviceWidth;
+      Hints[8] := DeviceHeight;
+    end
+    else
+    begin
+      if (MinSize.X > 0) or (MinSize.Y > 0) then
+      begin
+        Hints[0] := PMinSize;
+        Hints[5] := Max(1, Ceil(MinSize.X * Scale));
+        Hints[6] := Max(1, Ceil(MinSize.Y * Scale));
+      end;
+      if (MaxSize.X > 0) or (MaxSize.Y > 0) then
+      begin
+        Hints[0] := Hints[0] or PMaxSize;
+        Hints[7] := 65535;
+        Hints[8] := 65535;
+        if MaxSize.X > 0 then
+          Hints[7] := Max(Max(1, Integer(Hints[5])), Floor(MaxSize.X * Scale));
+        if MaxSize.Y > 0 then
+          Hints[8] := Max(Max(1, Integer(Hints[6])), Floor(MaxSize.Y * Scale));
+      end;
+    end;
+  end;
+  if Hints[0] <> 0 then
+    XChangeProperty(GDisplay, ID, Atom('WM_NORMAL_HINTS'), Atom('WM_SIZE_HINTS'), 32, 0,
+      @Hints[0], Length(Hints))
+  else if HasSizeHints then
+    XDeleteProperty(GDisplay, ID, Atom('WM_NORMAL_HINTS'));
+  HasSizeHints := Hints[0] <> 0;
+end;
+
+procedure TXFrameService.SetConstraints(const AForm: TCommonCustomForm; const AMinWidth, AMinHeight, AMaxWidth, AMaxHeight: Single);
+var
+  W: TXWindow;
+begin
+  if (AForm = nil) or not AForm.IsHandleAllocated then
+    Exit;
+  W := WindowOf(AForm.Handle);
+  if W = nil then
+    Exit;
+  W.MinSize := PointF(AMinWidth, AMinHeight);
+  W.MaxSize := PointF(AMaxWidth, AMaxHeight);
+  W.UpdateSizeHints;
 end;
 
 procedure TXFrameService.SetDecorated(const AHandle: TWindowHandle; const AValue: Boolean);
@@ -3019,7 +3347,8 @@ begin
   W := WindowOf(AHandle);
   Result := (W <> nil) and WMHas('_GTK_SHOW_WINDOW_MENU');
   if Result then
-    SendWM(W, '_GTK_SHOW_WINDOW_MENU', 0, Device(W.Bounds.Left + AClientPoint.X), Device(W.Bounds.Top + AClientPoint.Y));
+    SendWM(W, '_GTK_SHOW_WINDOW_MENU', 0, W.DeviceOrigin.X + Round(AClientPoint.X * W.Scale),
+      W.DeviceOrigin.Y + Round(AClientPoint.Y * W.Scale));
 end;
 
 procedure TXFrameService.Minimize(const AHandle: TWindowHandle);
@@ -3094,7 +3423,7 @@ begin
   FMUX.Api.FmuxSetWindowTitle := XSetTitle;
   FMUX.Api.FmuxSetWindowIcon := XSetWindowIcon;
   FMUX.Api.FmuxActivateWindow := XActivateWindow;
-  FMUX.Api.FmuxWindowBringToFront := XActivateWindow;
+  FMUX.Api.FmuxWindowBringToFront := XBringToFront;
   FMUX.Api.FmuxWindowSendToBack := XSendToBack;
   FMUX.Api.FmuxGetClientSize := XGetClientSize;
   FMUX.Api.FmuxSetClientSize := XSetClientSize;

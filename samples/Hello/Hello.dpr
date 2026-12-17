@@ -83,7 +83,9 @@ begin
   end;
   if Backend3D = 'vulkan' then
     RegisterVulkanContext
-  else if (Backend3D <> '') and (Backend3D <> 'opengl') then
+  else if Backend3D = 'opengl' then
+    RegisterOpenGLContext
+  else if (Backend3D <> '') and (Backend3D <> 'auto') then
     raise Exception.Create('Unknown 3D backend: ' + Backend3D);
   if OwnTitleBarRequested then
     Application.CreateForm(TTitleBarForm, TitleBarForm)

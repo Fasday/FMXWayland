@@ -100,16 +100,21 @@ begin
   if Assigned(ReadData) and Assigned(SkipWords) and
     (QueryExtension(D, 'XFIXES', @Fixes, @Event, @Error) <> 0) then
   begin
-    Req := GetRequest(D, Fixes, 12);
-    if Req = nil then
-      Fixes := 0
-    else
-    begin
-      Req[1] := 0; // QueryVersion 1.0
-      PCardinal(Req + 4)^ := 1;
-      PCardinal(Req + 8)^ := 0;
-      if Reply(D, R, 0, 1) = 0 then
-        Fixes := 0;
+    LockWire(D);
+    try
+      Req := GetRequest(D, Fixes, 12);
+      if Req = nil then
+        Fixes := 0
+      else
+      begin
+        Req[1] := 0; // QueryVersion 1.0
+        PCardinal(Req + 4)^ := 1;
+        PCardinal(Req + 8)^ := 0;
+        if Reply(D, R, 0, 1) = 0 then
+          Fixes := 0;
+      end;
+    finally
+      UnlockWire(D);
     end;
   end
   else
@@ -225,10 +230,15 @@ function CursorSerial: Pointer; cdecl;
 var
   R: TReply;
 begin
-  if ReadCursor(R, False) then
-    Result := Pointer(NativeUInt(R.Serial))
-  else
-    Result := nil;
+  LockWire(Display);
+  try
+    if ReadCursor(R, False) then
+      Result := Pointer(NativeUInt(R.Serial))
+    else
+      Result := nil;
+  finally
+    UnlockWire(Display);
+  end;
 end;
 
 function CursorImage(var HotX, HotY: Integer): Pointer; cdecl;
@@ -239,21 +249,26 @@ begin
   Result := nil;
   HotX := 0;
   HotY := 0;
-  if not ReadCursor(R, True) then
-    Exit;
-  if (R.Words = 0) or (R.Words > 4096 * 4096) or
-    (R.Words <> Cardinal(R.Width) * R.Height) then
-  begin
-    SkipWords(Display, R.Words);
-    Exit;
-  end;
+  LockWire(Display);
   try
-    B := FmuxBitmapCreate(R.Width, R.Height, nil);
-  except
-    SkipWords(Display, R.Words);
-    raise;
+    if not ReadCursor(R, True) then
+      Exit;
+    if (R.Words = 0) or (R.Words > 4096 * 4096) or
+      (R.Words <> Cardinal(R.Width) * R.Height) then
+    begin
+      SkipWords(Display, R.Words);
+      Exit;
+    end;
+    try
+      B := FmuxBitmapCreate(R.Width, R.Height, nil);
+    except
+      SkipWords(Display, R.Words);
+      raise;
+    end;
+    ReadData(Display, B.Data, R.Words * 4);
+  finally
+    UnlockWire(Display);
   end;
-  ReadData(Display, B.Data, R.Words * 4);
   HotX := R.HotX;
   HotY := R.HotY;
   Result := B;
@@ -266,18 +281,23 @@ begin
   Result := False;
   if Test = 0 then
     Exit;
-  Req := PInput(GetRequest(Display, Test, SizeOf(TInput)));
-  if Req = nil then
-    Exit;
-  FillChar(Req.Kind, SizeOf(TInput) - 4, 0);
-  Req.Minor := 2; // FakeInput
-  Req.Kind := Kind;
-  Req.Detail := Detail;
-  if Kind = 6 then
-  begin
-    Req.Root := RootWindow;
-    Req.X := X;
-    Req.Y := Y;
+  LockWire(Display);
+  try
+    Req := PInput(GetRequest(Display, Test, SizeOf(TInput)));
+    if Req = nil then
+      Exit;
+    FillChar(Req.Kind, SizeOf(TInput) - 4, 0);
+    Req.Minor := 2; // FakeInput
+    Req.Kind := Kind;
+    Req.Detail := Detail;
+    if Kind = 6 then
+    begin
+      Req.Root := RootWindow;
+      Req.X := X;
+      Req.Y := Y;
+    end;
+  finally
+    UnlockWire(Display);
   end;
   XFlush(Display);
   Result := True;

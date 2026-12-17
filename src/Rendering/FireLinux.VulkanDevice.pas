@@ -1,10 +1,10 @@
-﻿{ FireLinux: Vulkan 1.0 offscreen device and resources. MIT license. }
+﻿{ FireLinux: Vulkan 1.0 graphics device and resources. MIT license. }
 unit FireLinux.VulkanDevice;
 
 interface
 
 uses
-  System.SysUtils, FireLinux.VulkanApi;
+  System.SysUtils, System.Generics.Collections, FireLinux.VulkanApi;
 
 type
   TVulkanDevice = class;
@@ -33,13 +33,39 @@ type
     procedure BarrierRange(Cmd: VkCommandBuffer; OldLayout, NewLayout, BaseLevel, LevelCount: Cardinal);
     procedure Barrier(Cmd: VkCommandBuffer; NewLayout: Cardinal);
     procedure Upload(Bits: Pointer; Pitch: Integer);
+    procedure UploadRegion(Bits: Pointer; Pitch, X, Y, W, H: Integer);
+  end;
+
+  // A transfer command buffer is submitted before the scene which consumes
+  // its images. The submission owns all staging memory until its fence signals.
+  TVulkanTransfers = class
+    Cmd: VkCommandBuffer;
+    Buffers: TObjectList<TVulkanBuffer>;
+    Images: TList<IInterface>;
+    Used, Allocated: UInt64;
+    constructor Create;
+    destructor Destroy; override;
+    function Reserve(Size: UInt64; out Offset: UInt64): TVulkanBuffer;
+  end;
+
+  TVulkanSubmission = record
+    Fence: VkFence;
+    Cmd: VkCommandBuffer;
+    Transfers: TVulkanTransfers;
+  end;
+
+  TVulkanCounters = record
+    Submissions, Synchronous, Uploads, UploadBytes, AtlasTiles, Draws, PipelineBinds: UInt64;
+    DirectFans, StencilDraws, PartialFrames, RenderPixels, MergedDraws, AnalyticShapes: UInt64;
   end;
 
   TVulkanDevice = class
   private
     FMemory: VkPhysicalDeviceMemoryProperties;
+    FTransfers: TVulkanTransfers;
     function MemoryType(Bits, Flags: Cardinal): Cardinal;
   public
+    Counters: TVulkanCounters;
     Instance: VkInstance;
     Physical: VkPhysicalDevice;
     Handle: VkDevice;
@@ -48,9 +74,12 @@ type
     Pool: VkCommandPool;
     Properties: VkPhysicalDeviceProperties;
     DepthFormat: Cardinal;
+    WSI: Boolean;
     constructor Create;
     destructor Destroy; override;
     function BeginCommands: VkCommandBuffer;
+    procedure Enqueue(Cmd: VkCommandBuffer; Wait, Signal: UInt64; var Work: TVulkanSubmission);
+    procedure Finish(var Work: TVulkanSubmission);
     procedure Submit(Cmd: VkCommandBuffer);
     function SampleCount(Requested: Cardinal): Cardinal;
   end;
@@ -62,7 +91,7 @@ procedure CheckVk(ResultCode: VkResult; const Operation: string);
 implementation
 
 uses
-  System.Math, System.Generics.Collections;
+  System.Math, FireLinux.VulkanWSI;
 
 var
   GDevice: TVulkanDevice;
@@ -107,7 +136,7 @@ begin
   App := Default(VkApplicationInfo);
   App.sType := VK_STRUCTURE_TYPE_APPLICATION_INFO;
   App.pApplicationName := PAnsiChar('FireLinux');
-  App.apiVersion := $00400000; // Vulkan 1.0, no WSI or optional device extensions.
+  App.apiVersion := $00400000; // Vulkan 1.0, WSI is optional.
   Info := Default(VkInstanceCreateInfo);
   Info.sType := VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
   Info.pApplicationInfo := @App;
@@ -118,7 +147,7 @@ begin
     Info.enabledLayerCount := 1;
     Info.ppEnabledLayerNames := @Layers[0];
   end;
-  CheckVk(vkCreateInstance(@Info, nil, @Instance), 'create instance');
+  WSI := CreateWSIInstance(Info, Instance);
   Count := 0;
   CheckVk(vkEnumeratePhysicalDevices(Instance, @Count, nil), 'enumerate devices');
   if Count = 0 then
@@ -171,7 +200,7 @@ begin
   DeviceInfo.sType := VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   DeviceInfo.queueCreateInfoCount := 1;
   DeviceInfo.pQueueCreateInfos := @QueueInfo;
-  CheckVk(vkCreateDevice(Physical, @DeviceInfo, nil, @Handle), 'create logical device');
+  CreateWSIDevice(Physical, DeviceInfo, Handle, WSI);
   vkGetDeviceQueue(Handle, QueueFamily, 0, @Queue);
   PoolInfo := Default(VkCommandPoolCreateInfo);
   PoolInfo.sType := VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -185,6 +214,7 @@ begin
   if Handle <> 0 then
   begin
     vkDeviceWaitIdle(Handle);
+    FreeAndNil(FTransfers);
     if Pool <> 0 then
       vkDestroyCommandPool(Handle, Pool, nil);
     vkDestroyDevice(Handle, nil);
@@ -227,30 +257,111 @@ begin
   end;
 end;
 
-procedure TVulkanDevice.Submit(Cmd: VkCommandBuffer);
+constructor TVulkanTransfers.Create;
+begin
+  inherited;
+  Images := TList<IInterface>.Create;
+  Buffers := TObjectList<TVulkanBuffer>.Create(True);
+  Cmd := VulkanDevice.BeginCommands;
+end;
+
+destructor TVulkanTransfers.Destroy;
+begin
+  if Cmd <> 0 then
+    vkFreeCommandBuffers(GDevice.Handle, GDevice.Pool, 1, @Cmd);
+  Images.Free;
+  Buffers.Free;
+  inherited;
+end;
+
+function TVulkanTransfers.Reserve(Size: UInt64; out Offset: UInt64): TVulkanBuffer;
+begin
+  if (Buffers.Count = 0) or (Used + Size > Buffers.Last.Size) then
+  begin
+    Result := TVulkanBuffer.Create(Max(UInt64(65536), Size), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    Buffers.Add(Result);
+    Inc(Allocated, Result.Size);
+    Used := 0;
+  end
+  else
+    Result := Buffers.Last;
+  Offset := Used;
+  Inc(Used, Size);
+end;
+
+procedure TVulkanDevice.Finish(var Work: TVulkanSubmission);
+begin
+  if Work.Fence = 0 then
+    Exit;
+  CheckVk(vkWaitForFences(Handle, 1, @Work.Fence, VK_TRUE, High(UInt64)), 'wait for commands');
+  vkDestroyFence(Handle, Work.Fence, nil);
+  Work.Fence := 0;
+  vkFreeCommandBuffers(Handle, Pool, 1, @Work.Cmd);
+  Work.Cmd := 0;
+  FreeAndNil(Work.Transfers);
+end;
+
+procedure TVulkanDevice.Enqueue(Cmd: VkCommandBuffer; Wait, Signal: UInt64; var Work: TVulkanSubmission);
 var
+  Stage: Cardinal;
   Info: VkSubmitInfo;
   FenceInfo: VkFenceCreateInfo;
   Fence: VkFence;
+  Commands: array[0..1] of VkCommandBuffer;
 begin
+  Assert(Work.Fence = 0);
   Fence := 0;
   try
     CheckVk(vkEndCommandBuffer(Cmd), 'end commands');
     FenceInfo := Default(VkFenceCreateInfo);
     FenceInfo.sType := VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    Fence := 0;
     CheckVk(vkCreateFence(Handle, @FenceInfo, nil, @Fence), 'create fence');
     Info := Default(VkSubmitInfo);
     Info.sType := VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    Info.commandBufferCount := 1;
-    Info.pCommandBuffers := @Cmd;
+    if Wait <> 0 then
+    begin
+      Stage := VK_PIPELINE_STAGE_TRANSFER_BIT;
+      Info.waitSemaphoreCount := 1;
+      Info.pWaitSemaphores := @Wait;
+      Info.pWaitDstStageMask := @Stage;
+    end;
+    if Signal <> 0 then
+    begin
+      Info.signalSemaphoreCount := 1;
+      Info.pSignalSemaphores := @Signal;
+    end;
+    if FTransfers <> nil then
+    begin
+      CheckVk(vkEndCommandBuffer(FTransfers.Cmd), 'end uploads');
+      Commands[0] := FTransfers.Cmd;
+      Inc(Info.commandBufferCount);
+    end;
+    Commands[Info.commandBufferCount] := Cmd;
+    Inc(Info.commandBufferCount);
+    Info.pCommandBuffers := @Commands[0];
     CheckVk(vkQueueSubmit(Queue, 1, @Info, Fence), 'submit commands');
-    CheckVk(vkWaitForFences(Handle, 1, @Fence, VK_TRUE, High(UInt64)), 'wait for commands');
-  finally
+    Inc(Counters.Submissions);
+    Work.Fence := Fence;
+    Work.Cmd := Cmd;
+    Work.Transfers := FTransfers;
+    FTransfers := nil;
+  except
     if Fence <> 0 then
       vkDestroyFence(Handle, Fence, nil);
     vkFreeCommandBuffers(Handle, Pool, 1, @Cmd);
+    FreeAndNil(FTransfers);
+    raise;
   end;
+end;
+
+procedure TVulkanDevice.Submit(Cmd: VkCommandBuffer);
+var
+  Work: TVulkanSubmission;
+begin
+  Inc(Counters.Synchronous);
+  Work := Default(TVulkanSubmission);
+  Enqueue(Cmd, 0, 0, Work);
+  Finish(Work);
 end;
 
 function TVulkanDevice.SampleCount(Requested: Cardinal): Cardinal;
@@ -428,63 +539,81 @@ begin
 end;
 
 procedure TVulkanImage.Upload(Bits: Pointer; Pitch: Integer);
+begin
+  UploadRegion(Bits, Pitch, 0, 0, Width, Height);
+end;
+
+procedure TVulkanImage.UploadRegion(Bits: Pointer; Pitch, X, Y, W, H: Integer);
 var
   Staging: TVulkanBuffer;
   Cmd: VkCommandBuffer;
   Region: VkBufferImageCopy;
-  Y, Level, W, H, NextW, NextH: Cardinal;
+  Row, Level, NextW, NextH: Cardinal;
   Blit: VkImageBlit;
+  D: TVulkanDevice;
+  Offset: UInt64;
 begin
-  TMonitor.Enter(VulkanDevice);
+  if (W <= 0) or (H <= 0) or (X < 0) or (Y < 0) or
+    (Int64(X) + W > Width) or (Int64(Y) + H > Height) or
+    ((Levels > 1) and ((W <> Integer(Width)) or (H <> Integer(Height)))) then
+    raise EArgumentException.Create('Vulkan: invalid texture region');
+  D := VulkanDevice;
+  TMonitor.Enter(D);
   try
-    Staging := TVulkanBuffer.Create(UInt64(Width) * Height * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    try
-      for Y := 0 to Height - 1 do
-        Move(PByte(NativeUInt(Bits) + NativeUInt(Y) * NativeUInt(Pitch))^,
-          PByte(NativeUInt(Staging.Data) + NativeUInt(Y) * Width * 4)^, Width * 4);
-      Cmd := VulkanDevice.BeginCommands;
-      Barrier(Cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-      Region := Default(VkBufferImageCopy);
-      Region.imageSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
-      Region.imageSubresource.layerCount := 1;
-      Region.imageExtent.width := Width;
-      Region.imageExtent.height := Height;
-      Region.imageExtent.depth := 1;
-      vkCmdCopyBufferToImage(Cmd, Staging.Buffer, Image, Layout, 1, @Region);
-      W := Width;
-      H := Height;
-      for Level := 1 to Levels - 1 do
-      begin
-        NextW := Max(Cardinal(1), W shr 1);
-        NextH := Max(Cardinal(1), H shr 1);
-        BarrierRange(Cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Level - 1, 1);
-        Blit := Default(VkImageBlit);
-        Blit.srcSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
-        Blit.srcSubresource.mipLevel := Level - 1;
-        Blit.srcSubresource.layerCount := 1;
-        Blit.srcOffsets[1].x := W;
-        Blit.srcOffsets[1].Y := H;
-        Blit.srcOffsets[1].z := 1;
-        Blit.dstSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
-        Blit.dstSubresource.mipLevel := Level;
-        Blit.dstSubresource.layerCount := 1;
-        Blit.dstOffsets[1].x := NextW;
-        Blit.dstOffsets[1].Y := NextH;
-        Blit.dstOffsets[1].z := 1;
-        vkCmdBlitImage(Cmd, Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-          Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, @Blit, VK_FILTER_LINEAR);
-        BarrierRange(Cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Level - 1, 1);
-        W := NextW;
-        H := NextH;
-      end;
-      BarrierRange(Cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Levels - 1, 1);
-      Layout := VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-      VulkanDevice.Submit(Cmd);
-    finally
-      Staging.Free;
+    // Bound temporary memory even when a client loads many textures before drawing.
+    if (D.FTransfers <> nil) and (D.FTransfers.Allocated >= 8 * 1024 * 1024) then
+      D.Submit(D.BeginCommands);
+    if D.FTransfers = nil then
+      D.FTransfers := TVulkanTransfers.Create;
+    Staging := D.FTransfers.Reserve(UInt64(W) * Cardinal(H) * 4, Offset);
+    D.FTransfers.Images.Add(Self as IInterface);
+    Inc(D.Counters.Uploads);
+    Inc(D.Counters.UploadBytes, UInt64(W) * Cardinal(H) * 4);
+    for Row := 0 to H - 1 do
+      Move(PByte(NativeInt(Bits) + NativeInt(Row) * Pitch)^,
+        PByte(NativeUInt(Staging.Data) + Offset + NativeUInt(Row) * Cardinal(W) * 4)^, W * 4);
+    Cmd := D.FTransfers.Cmd;
+    Barrier(Cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Region := Default(VkBufferImageCopy);
+    Region.bufferOffset := Offset;
+    Region.imageOffset.x := X;
+    Region.imageOffset.y := Y;
+    Region.imageSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+    Region.imageSubresource.layerCount := 1;
+    Region.imageExtent.width := W;
+    Region.imageExtent.height := H;
+    Region.imageExtent.depth := 1;
+    vkCmdCopyBufferToImage(Cmd, Staging.Buffer, Image, Layout, 1, @Region);
+    W := Width;
+    H := Height;
+    for Level := 1 to Levels - 1 do
+    begin
+      NextW := Max(1, W shr 1);
+      NextH := Max(1, H shr 1);
+      BarrierRange(Cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Level - 1, 1);
+      Blit := Default(VkImageBlit);
+      Blit.srcSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+      Blit.srcSubresource.mipLevel := Level - 1;
+      Blit.srcSubresource.layerCount := 1;
+      Blit.srcOffsets[1].X := W;
+      Blit.srcOffsets[1].Y := H;
+      Blit.srcOffsets[1].z := 1;
+      Blit.dstSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+      Blit.dstSubresource.mipLevel := Level;
+      Blit.dstSubresource.layerCount := 1;
+      Blit.dstOffsets[1].X := NextW;
+      Blit.dstOffsets[1].Y := NextH;
+      Blit.dstOffsets[1].z := 1;
+      vkCmdBlitImage(Cmd, Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, @Blit, VK_FILTER_LINEAR);
+      BarrierRange(Cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Level - 1, 1);
+      W := NextW;
+      H := NextH;
     end;
+    BarrierRange(Cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Levels - 1, 1);
+    Layout := VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   finally
-    TMonitor.Exit(VulkanDevice);
+    TMonitor.Exit(D);
   end;
 end;
 
@@ -492,7 +621,8 @@ initialization
   GDeviceLock := TObject.Create;
 
 finalization
-  FreeAndNil(GDevice);
+  GDevice.Free;
+  GDevice := nil;
   GDeviceLock.Free;
 
 end.

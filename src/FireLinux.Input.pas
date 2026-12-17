@@ -28,7 +28,8 @@ implementation
 
 uses
   System.SysUtils, System.Math, System.UITypes, System.Generics.Collections,
-  FMX.Types, FMX.Forms, FireLinux.Posix, FireLinux.CairoApi, FireLinux.Log;
+  FMX.Types, FMX.Forms, FireLinux.Menus, FireLinux.Posix, FireLinux.CairoApi,
+  FireLinux.Log;
 
 const
   Slop = 8;
@@ -420,6 +421,8 @@ begin
   else if Click and Assigned(FInfo.Motion) then
   begin
     // Commit a tap only after it can no longer become a drag, hold or multi-touch gesture.
+    if FInfo.Popup and HandlePopupMenuPress(P) then
+      Exit;
     FInfo.Motion(FInfo.Data, TFmuxMotionKind.Down, P.X, P.Y, FMUX_STATE_LEFT);
     if Assigned(FInfo.Motion) then
       FInfo.Motion(FInfo.Data, TFmuxMotionKind.Up, P.X, P.Y, FMUX_STATE_LEFT);

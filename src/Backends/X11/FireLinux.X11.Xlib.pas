@@ -216,6 +216,7 @@ var
   XQueryTree: function(D: Pointer; W: TXID; Root, Parent: PXID; Children: PPointer; Count: PCardinal): Integer; cdecl;
   XGetGeometry: function(D: Pointer; Drawable: TXID; Root: PXID; X, Y: PInteger; Width, Height, Border, Depth: PCardinal): Integer; cdecl;
   XQueryPointer: function(D: Pointer; W: TXID; Root, Child: PXID; RX, RY, X, Y: PInteger; Mask: PCardinal): Integer; cdecl;
+  XSetInputFocus: function(D: Pointer; W: TXID; RevertTo: Integer; Time: TXID): Integer; cdecl;
   XGetInputFocus: function(D: Pointer; Focus: PXID; RevertTo: PInteger): Integer; cdecl;
   XGrabPointer: function(D: Pointer; W: TXID; OwnerEvents: Integer; Mask: Cardinal; PointerMode, KeyboardMode: Integer; Confine, Cursor, Time: TXID): Integer; cdecl;
   XUngrabPointer: function(D: Pointer; Time: TXID): Integer; cdecl;
@@ -255,7 +256,15 @@ var
   XGetSelectionOwner: function(D: Pointer; Selection: TXID): TXID; cdecl;
   XConvertSelection: function(D: Pointer; Selection, Target, Prop, Requestor, Time: TXID): Integer; cdecl;
 
+// Use only around private _XGetRequest, _XReply and _XRead sequences.
+// Public Xlib entry points acquire this mutex internally.
+procedure LockWire(D: Pointer);
+
+procedure UnlockWire(D: Pointer);
+
 function XlibSymbol(const Name: UTF8String): Pointer;
+
+function XextSymbol(const Name: PAnsiChar): Pointer;
 
 procedure LoadXlib;
 
@@ -280,12 +289,45 @@ var
   GLib: NativeUInt;
   GLoaded: Boolean;
 
+type
+  PXWireLocks = ^TXWireLocks;
+
+  TXWireLocks = record
+    Lock: procedure(Display: Pointer); cdecl;
+    Unlock: procedure(Display: Pointer); cdecl;
+  end;
+
+  // Xlibint.h, Linux LP64. The extension ABI places lock_fns immediately
+  // after bigreq_size. XLockDisplay is a different, application-level lock.
+  PXDisplayABI = ^TXDisplayABI;
+
+  TXDisplayABI = record
+    Prefix: array[0..327] of Byte;
+    EventVec, WireVec: array[0..127] of Pointer;
+    LockMeaning, LockInfo, AsyncHandlers, BigReqSize: NativeUInt;
+    Locks: PXWireLocks;
+  end;
+
+procedure LockWire(D: Pointer);
+begin
+  if (D <> nil) and (PXDisplayABI(D).Locks <> nil) then
+    PXDisplayABI(D).Locks.Lock(D);
+end;
+
+procedure UnlockWire(D: Pointer);
+begin
+  if (D <> nil) and (PXDisplayABI(D).Locks <> nil) then
+    PXDisplayABI(D).Locks.Unlock(D);
+end;
+
 function XlibSymbol(const Name: UTF8String): Pointer;
 begin
   Result := dlsym(GLib, PAnsiChar(Name));
 end;
 
 procedure LoadXlib;
+var
+  InitThreads: function: Integer; cdecl;
 
   function Sym(const Name: UTF8String): Pointer;
   begin
@@ -301,6 +343,10 @@ begin
     GLib := dlopen('libX11.so.6', RTLD_NOW or RTLD_LOCAL);
   if GLib = 0 then
     raise Exception.Create('Cannot load libX11.so.6: ' + string(UTF8String(dlerror)));
+  // VK_KHR_xlib_surface requires this before any other Xlib call.
+  InitThreads := Sym('XInitThreads');
+  if InitThreads() = 0 then
+    raise Exception.Create('X11: cannot initialize Xlib thread support');
   XOpenDisplay := Sym('XOpenDisplay');
   XCloseDisplay := Sym('XCloseDisplay');
   XSetErrorHandler := Sym('XSetErrorHandler');
@@ -344,6 +390,7 @@ begin
   XQueryTree := Sym('XQueryTree');
   XGetGeometry := Sym('XGetGeometry');
   XQueryPointer := Sym('XQueryPointer');
+  XSetInputFocus := Sym('XSetInputFocus');
   XGetInputFocus := Sym('XGetInputFocus');
   XGrabPointer := Sym('XGrabPointer');
   XUngrabPointer := Sym('XUngrabPointer');
@@ -398,8 +445,8 @@ type
   PXRenderPictFormat = ^TXRenderPictFormat;
 
 var
-  GRenderLib, GShapeLib: NativeUInt;
-  GRenderTried, GShapeTried: Boolean;
+  GRenderLib, GXextLib: NativeUInt;
+  GRenderTried, GXextTried: Boolean;
   XRenderFindVisualFormat: function(D, Visual: Pointer): PXRenderPictFormat; cdecl;
   XShapeQueryExtension: function(D: Pointer; EventBase, ErrorBase: PInteger): Integer; cdecl;
   XShapeCombineRectangles: procedure(D: Pointer; W: TXID; Kind, X, Y: Integer; Rectangles: Pointer; Count, Operation, Ordering: Integer); cdecl;
@@ -488,20 +535,24 @@ begin
   end;
 end;
 
+function XextSymbol(const Name: PAnsiChar): Pointer;
+begin
+  if not GXextTried then
+  begin
+    GXextTried := True;
+    GXextLib := dlopen('libXext.so.6', RTLD_NOW or RTLD_LOCAL);
+  end;
+  if GXextLib = 0 then
+    Exit(nil);
+  Result := dlsym(GXextLib, Name);
+end;
+
 function HasXShape(D: Pointer): Boolean;
 var
   EventBase, ErrorBase: Integer;
 begin
-  if not GShapeTried then
-  begin
-    GShapeTried := True;
-    GShapeLib := dlopen('libXext.so.6', RTLD_NOW or RTLD_LOCAL);
-    if GShapeLib <> 0 then
-    begin
-      XShapeQueryExtension := dlsym(GShapeLib, 'XShapeQueryExtension');
-      XShapeCombineRectangles := dlsym(GShapeLib, 'XShapeCombineRectangles');
-    end;
-  end;
+  XShapeQueryExtension := XextSymbol('XShapeQueryExtension');
+  XShapeCombineRectangles := XextSymbol('XShapeCombineRectangles');
   Result := Assigned(XShapeQueryExtension) and Assigned(XShapeCombineRectangles);
   if Result then
     Result := XShapeQueryExtension(D, @EventBase, @ErrorBase) <> 0;

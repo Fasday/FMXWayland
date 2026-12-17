@@ -100,6 +100,46 @@ type
 
   PPangoRectangle = ^TPangoRectangle;
 
+  // Linux64 public PangoGlyphItem, PangoItem and PangoGlyphString prefixes.
+  TPangoGlyphInfo = record
+    Glyph: Cardinal;
+    Width, XOffset, YOffset: Integer;
+    Flags: Cardinal;
+  end;
+
+  PPangoGlyphInfo = ^TPangoGlyphInfo;
+
+  TPangoGlyphString = record
+    Count: Integer;
+    Glyphs: PPangoGlyphInfo;
+    Clusters: PInteger;
+    Space: Integer;
+  end;
+
+  PPangoGlyphString = ^TPangoGlyphString;
+
+  TPangoItem = record
+    Offset, Length, NumChars: Integer;
+    ShapeEngine, LangEngine, Font: Pointer;
+  end;
+
+  PPangoItem = ^TPangoItem;
+
+  TPangoRun = record
+    Item: PPangoItem;
+    Glyphs: PPangoGlyphString;
+  end;
+
+  PPangoRun = ^TPangoRun;
+
+  // Public PangoAttribute header. Indices are UTF-8 bytes, end exclusive.
+  TPangoAttribute = record
+    Klass: Pointer;
+    StartIndex, EndIndex: Cardinal;
+  end;
+
+  PPangoAttribute = ^TPangoAttribute;
+
 /// <summary>Loads the libraries and their functions (once; thread-safe). Raises an exception that names what is
 /// missing.</summary>
 procedure LoadGraphicsLibraries;
@@ -189,9 +229,22 @@ var
   pango_layout_set_wrap: procedure(Layout: Pointer; Wrap: Integer); cdecl;
   pango_layout_set_alignment: procedure(Layout: Pointer; Align: Integer); cdecl;
   pango_layout_set_ellipsize: procedure(Layout: Pointer; Ellipsize: Integer); cdecl;
+  pango_version: function: Integer; cdecl;
+  pango_layout_get_iter: function(Layout: Pointer): Pointer; cdecl;
+  pango_layout_iter_free: procedure(Iter: Pointer); cdecl;
+  pango_layout_iter_get_run_readonly: function(Iter: Pointer): PPangoRun; cdecl;
+  pango_layout_iter_next_run: function(Iter: Pointer): Integer; cdecl;
+  pango_layout_iter_get_baseline: function(Iter: Pointer): Integer; cdecl;
+  pango_layout_iter_get_run_extents: procedure(Iter: Pointer; Ink, Logical: PPangoRectangle); cdecl;
+  pango_font_get_glyph_extents: procedure(Font: Pointer; Glyph: Cardinal; Ink, Logical: PPangoRectangle); cdecl;
   pango_layout_get_extents: procedure(Layout: Pointer; Ink, Logical: PPangoRectangle); cdecl;
   pango_layout_index_to_pos: procedure(Layout: Pointer; Index: Integer; Position: PPangoRectangle); cdecl;
   pango_layout_xy_to_index: function(Layout: Pointer; X, Y: Integer; Index, Trailing: PInteger): Integer; cdecl;
+  pango_attr_list_change: procedure(Attrs, Attr: Pointer); cdecl;
+  pango_attr_foreground_new: function(Red, Green, Blue: Word): Pointer; cdecl;
+  pango_attr_foreground_alpha_new: function(Alpha: Word): Pointer; cdecl;
+  pango_font_description_set_stretch: procedure(Desc: Pointer; Stretch: Integer); cdecl;
+  pango_attr_font_desc_new: function(Desc: Pointer): Pointer; cdecl;
   pango_attr_list_new: function(): Pointer; cdecl;
   pango_attr_list_unref: procedure(Attrs: Pointer); cdecl;
   pango_attr_underline_new: function(Underline: Integer): Pointer; cdecl;
@@ -201,6 +254,7 @@ var
   pango_font_map_list_families: procedure(FontMap: Pointer; Families: PPointer; Count: PInteger); cdecl;
   pango_font_family_get_name: function(Family: Pointer): PAnsiChar; cdecl;
   pango_cairo_create_layout: function(Cr: Pointer): Pointer; cdecl;
+  pango_cairo_show_glyph_string: procedure(Cr, Font: Pointer; Glyphs: PPangoGlyphString); cdecl;
   pango_cairo_show_layout: procedure(Cr, Layout: Pointer); cdecl;
   pango_cairo_layout_path: procedure(Cr, Layout: Pointer); cdecl;
   pango_cairo_font_map_get_default: function(): Pointer; cdecl;
@@ -218,6 +272,7 @@ var
   gdk_pixbuf_new: function(Colorspace, HasAlpha, BitsPerSample, Width, Height: Integer): Pointer; cdecl;
   gdk_pixbuf_save_to_bufferv: function(Pixbuf: Pointer; Buffer: PPointer; Size: PNativeUInt; Format: PAnsiChar; Keys, Values: Pointer; Error: PPointer): Integer; cdecl;
   g_signal_connect_data: function(Instance: Pointer; Signal: PAnsiChar; Handler, Data, DestroyData: Pointer; Flags: Integer): NativeUInt; cdecl;
+  g_object_ref: function(Obj: Pointer): Pointer; cdecl;
   g_object_unref: procedure(Obj: Pointer); cdecl;
   g_spawn_sync: function(WorkingDir: PAnsiChar; Argv, Envp: PPAnsiChar; Flags: Integer; Setup, Data: Pointer; Stdout, Stderr: PPAnsiChar; Status: PInteger; Error: PPointer): Integer; cdecl;
   g_get_environ: function: PPAnsiChar; cdecl;
@@ -380,9 +435,22 @@ begin
     pango_layout_set_wrap := Sym(H_pango, 'pango_layout_set_wrap');
     pango_layout_set_alignment := Sym(H_pango, 'pango_layout_set_alignment');
     pango_layout_set_ellipsize := Sym(H_pango, 'pango_layout_set_ellipsize');
+    pango_version := Sym(H_pango, 'pango_version');
+    pango_layout_get_iter := Sym(H_pango, 'pango_layout_get_iter');
+    pango_layout_iter_free := Sym(H_pango, 'pango_layout_iter_free');
+    pango_layout_iter_get_run_readonly := Sym(H_pango, 'pango_layout_iter_get_run_readonly');
+    pango_layout_iter_next_run := Sym(H_pango, 'pango_layout_iter_next_run');
+    pango_layout_iter_get_baseline := Sym(H_pango, 'pango_layout_iter_get_baseline');
+    pango_layout_iter_get_run_extents := Sym(H_pango, 'pango_layout_iter_get_run_extents');
+    pango_font_get_glyph_extents := Sym(H_pango, 'pango_font_get_glyph_extents');
     pango_layout_get_extents := Sym(H_pango, 'pango_layout_get_extents');
     pango_layout_index_to_pos := Sym(H_pango, 'pango_layout_index_to_pos');
     pango_layout_xy_to_index := Sym(H_pango, 'pango_layout_xy_to_index');
+    pango_attr_list_change := Sym(H_pango, 'pango_attr_list_change');
+    pango_attr_foreground_new := Sym(H_pango, 'pango_attr_foreground_new');
+    pango_attr_foreground_alpha_new := Sym(H_pango, 'pango_attr_foreground_alpha_new');
+    pango_font_description_set_stretch := Sym(H_pango, 'pango_font_description_set_stretch');
+    pango_attr_font_desc_new := Sym(H_pango, 'pango_attr_font_desc_new');
     pango_attr_list_new := Sym(H_pango, 'pango_attr_list_new');
     pango_attr_list_unref := Sym(H_pango, 'pango_attr_list_unref');
     pango_attr_underline_new := Sym(H_pango, 'pango_attr_underline_new');
@@ -393,6 +461,7 @@ begin
     pango_font_family_get_name := Sym(H_pango, 'pango_font_family_get_name');
     OpenLibrary(H_pangocairo, 'libpangocairo-1.0.so.0');
     pango_cairo_create_layout := Sym(H_pangocairo, 'pango_cairo_create_layout');
+    pango_cairo_show_glyph_string := Sym(H_pangocairo, 'pango_cairo_show_glyph_string');
     pango_cairo_show_layout := Sym(H_pangocairo, 'pango_cairo_show_layout');
     pango_cairo_layout_path := Sym(H_pangocairo, 'pango_cairo_layout_path');
     pango_cairo_font_map_get_default := Sym(H_pangocairo, 'pango_cairo_font_map_get_default');
@@ -414,6 +483,7 @@ begin
     gdk_pixbuf_save_to_bufferv := Sym(H_pixbuf, 'gdk_pixbuf_save_to_bufferv');
     OpenLibrary(H_gobject, 'libgobject-2.0.so.0');
     g_signal_connect_data := Sym(H_gobject, 'g_signal_connect_data');
+    g_object_ref := Sym(H_gobject, 'g_object_ref');
     g_object_unref := Sym(H_gobject, 'g_object_unref');
     GLoaded := True;
   finally

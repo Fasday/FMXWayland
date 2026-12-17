@@ -5,7 +5,7 @@ interface
 uses
   System.Types, FMX.Forms, FMX.Graphics;
 
-// The caller owns the returned copy of the last raster client frame.
+// The caller owns the returned copy of the last client frame. Direct 3D windows read pixels on demand.
 function CaptureWindow(Form: TCommonCustomForm): TBitmap;
 
 // On Wayland, route FmuxGen* to a user-approved desktop session instead of our windows.

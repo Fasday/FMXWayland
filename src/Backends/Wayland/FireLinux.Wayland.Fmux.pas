@@ -39,12 +39,13 @@ uses
   FMX.Platform, FMX.Platform.Linux, FMUX.Api, FireLinux.Log, FireLinux.Posix,
   FireLinux.Wayland.Platform, FireLinux.Wayland.Native, FireLinux.Frame,
   FireLinux.SystemFont, FireLinux.Cairo, FireLinux.RasterFrame,
-  FireLinux.Dialogs, FireLinux.OpenGL, FireLinux.Wayland.TextInput,
-  FireLinux.DragFormats, FireLinux.Wayland.Protocol.TextInputUnstableV3,
-  FMX.Text, FMX.Edit, FMX.Memo, FMX.Presentation.Style, FireLinux.Ime,
-  FireLinux.Wayland.DragDrop, System.Rtti, FireLinux.Menus, FireLinux.Clipboard,
-  FireLinux.Input, FireLinux.Desktop, FireLinux.Portal,
-  FireLinux.Wayland.CursorImage, FireLinux.Wayland.RemoteInput;
+  FireLinux.Dialogs, FireLinux.OpenGL, FireLinux.Vulkan, FireLinux.Form3D,
+  FireLinux.Wayland.TextInput, FireLinux.DragFormats,
+  FireLinux.Wayland.Protocol.TextInputUnstableV3, FMX.Text, FMX.Edit, FMX.Memo,
+  FMX.Presentation.Style, FireLinux.Ime, FireLinux.Wayland.DragDrop, System.Rtti,
+  FireLinux.Menus, FireLinux.LegacyMenus, FireLinux.Clipboard, FireLinux.Input,
+  FireLinux.Desktop, FireLinux.Portal, FireLinux.Wayland.CursorImage,
+  FireLinux.Wayland.RemoteInput;
 
 type
   /// <summary>An FMX window.</summary>
@@ -61,6 +62,8 @@ type
     // FMX's cairo canvas paints into FRetained, the window's latest frame (buffer pixels, no row padding); the
     // wl_shm buffers rotate and hold older frames, so each gets what changed since the frame it holds.
     FRetained: TArray<Cardinal>;
+    FReadback: IGLReadback;
+    FDirectFailed, FDirectFrame: Boolean;
     FRetainedWidth: Integer;
     FRetainedHeight: Integer;
     FRetainedSerial: Int64;
@@ -82,6 +85,7 @@ type
   protected
     procedure DoDecorationChanged(const OldInsets: TRect); override;
     procedure DoDrawTitle(const AFrame: PRasterFrame; const ARect: TRect; const ATitle: string; const AActive: Boolean); override;
+    function DirectFormEnabled: Boolean; override;
     procedure DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF); override;
     procedure DoResized; override;
     procedure DoMoved; override;
@@ -89,6 +93,7 @@ type
     procedure DoActivate(const AActive: Boolean); override;
     procedure DoCloseRequest; override;
     procedure DoPopupDone; override;
+    function DismissOutsidePopup(const Client: TPointF): Boolean; override;
     procedure DoTouch(Event: TWlTouchEvent; Id: Integer; const Client: TPointF); override;
     procedure DoPointer(const AEvent: TWlPointerEvent; const AX, AY: Single; const AState, AWheelDelta: Integer); override;
     procedure DoKey(const AEvent: TWlKeyEvent; const AKey: Word; const AChar: Char; const AState: Integer); override;
@@ -147,6 +152,9 @@ type
 var
   GWakeProc: TFmuxWakeMainThreadProc = nil;
   GMainWindow: TFmuxWindow = nil;
+  GCapture: TFmuxWindow;
+  // Back to front, independent of the protocol object's creation order.
+  GWindowStack: TList<TFmuxWindow>;
   // The windows of the modal loops, innermost last; nil for a dialog of another client (a portal's).
   GModalStack: TList<TFmuxWindow> = nil;
   // For each open portal dialog: the window exported as its parent (nil: none).
@@ -165,7 +173,7 @@ var
   GDragImage: TWlDragImage;
   GGeneratedWindow: TFmuxWindow;
   GGeneratedPoint: TPointF;
-  GGeneratedButtons, GGeneratedMods, GDispatching: Integer;
+  GGeneratedButtons, GGeneratedDismissButtons, GGeneratedMods, GDispatching: Integer;
   GDesktopBusy: Boolean;
 
 {$REGION 'Helpers'}
@@ -186,20 +194,69 @@ begin
       end;
     end;
   end;
+  if not Assigned(Result.OnLayoutChanged) then
+    Result.OnLayoutChanged :=
+      procedure
+      begin
+        Screen.UpdateDisplayInformation;
+      end;
 end;
 
 /// The window of an FMUX window pointer, if it is still alive.
-function Win(const AWnd: Pointer): TFmuxWindow; inline;
+function Win(const AWnd: Pointer): TFmuxWindow;
 begin
   Result := TFmuxWindow(AWnd);
+  if (Result <> nil) and ((WlDisplay = nil) or not WlDisplay.Windows.Contains(Result)) then
+    Result := nil;
 end;
 
-/// Input goes to the top modal window and to popups only while a modal loop runs (none of the program's windows
-/// while another client's dialog is on top).
 function InputAllowed(const AWindow: TWlWindow): Boolean;
+var
+  Owner: TWlWindow;
 begin
-  Result := (GModalStack = nil) or (GModalStack.Count = 0) or
-    ((GModalStack.Last <> nil) and ((AWindow = GModalStack.Last) or (AWindow.Kind = TWlWindowKind.Popup)));
+  if (GModalStack = nil) or (GModalStack.Count = 0) then
+    Exit(True);
+  Owner := AWindow;
+  while (Owner <> nil) and (Owner.Kind = TWlWindowKind.Popup) do
+    Owner := Owner.Parent;
+  Result := (Owner <> nil) and (Owner = GModalStack.Last);
+end;
+
+function CanReceive(W: TFmuxWindow): Boolean;
+begin
+  Result := (Win(W) <> nil) and W.Visible and (W.State <> TWlWindowState.Minimized) and InputAllowed(W);
+end;
+
+procedure ForgetInput(W: TFmuxWindow);
+begin
+  if GCapture = W then
+    GCapture := nil;
+  if GGeneratedWindow = W then
+  begin
+    GGeneratedWindow := nil;
+    GGeneratedButtons := 0;
+  end;
+end;
+
+function StackLayer(W: TFmuxWindow): Integer;
+begin
+  if W.Kind = TWlWindowKind.Popup then
+    Exit(2);
+  Result := Ord(W.FCreate.StayOnTop);
+end;
+
+procedure StackWindow(W: TFmuxWindow; Front: Boolean);
+var
+  I, Layer: Integer;
+begin
+  if GWindowStack = nil then
+    GWindowStack := TList<TFmuxWindow>.Create;
+  GWindowStack.Remove(W);
+  Layer := StackLayer(W);
+  I := 0;
+  while (I < GWindowStack.Count) and (StackLayer(GWindowStack[I]) < Layer + Ord(Front)) do
+    Inc(I);
+  GWindowStack.Insert(I, W);
 end;
 
 /// The window of the innermost modal form (other clients' dialogs skipped), or nil.
@@ -397,14 +454,37 @@ begin
   Result := GCanvasKind = TFmuxCanvasKind.Cairo;
 end;
 
+function TFmuxWindow.DirectFormEnabled: Boolean;
+begin
+  Result := not FDirectFailed and DirectForm(FCreate);
+end;
+
 procedure TFmuxWindow.DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF);
 var
   R: TRectF;
 begin
   if not Assigned(FCreate.PaintCallback) then
     Exit;
-  if PaintOpenGLForm(Self, FCreate, AFrame, ADirty) then
-    FullDamage := True
+  if PaintForm3D(Self, FCreate, AFrame, ADirty, FReadback) then
+  begin
+    if Win(Self) = nil then
+      Exit;
+    FDirectFrame := (AFrame.NativeWindow <> nil) and AFrame.Drawn;
+    if AFrame.NativeWindow <> nil then
+    begin
+      if not AFrame.Drawn and not AFrame.Retry then
+      begin
+        FDirectFailed := True;
+        FReadback := nil;
+      end;
+      Exit;
+    end;
+    FullDamage := True;
+    if AFrame.Pending or ((FReadback <> nil) and FReadback.Pending) then
+      DeferredPaintAt := MonotonicMs + 1;
+    if not AFrame.Drawn then
+      Exit;
+  end
   else if DefaultCanvasIsCairo then
     PaintCairo(AFrame, ADirty)
   else
@@ -579,6 +659,8 @@ end;
 
 procedure TFmuxWindow.DoStateChanged(const AState: TWlWindowState);
 begin
+  if AState = TWlWindowState.Minimized then
+    ForgetInput(Self);
   if Assigned(FCreate.StateChanged) then
     FCreate.StateChanged(FCreate.Data, TFmuxWindowState(Ord(AState)));
 end;
@@ -593,7 +675,9 @@ begin
       GModalStack.Last.Activate;
     Exit;
   end;
-  if not AActive then
+  if AActive then
+    StackWindow(Self, True)
+  else
     FInput.Leave;
   if Assigned(FCreate.Activate) then
     FCreate.Activate(FCreate.Data, AActive);
@@ -607,8 +691,24 @@ end;
 
 procedure TFmuxWindow.DoPopupDone;
 begin
+  ForgetInput(Self);
   if Assigned(FCreate.Close) then
     FCreate.Close(FCreate.Data);
+end;
+
+function TFmuxWindow.DismissOutsidePopup(const Client: TPointF): Boolean;
+var
+  Popup: TFmuxWindow;
+begin
+  // FMX opens menu-bar popups from a timer, without a Wayland grab
+  // serial. Its MouseCapture would redirect the owner's next press back
+  // to the menu, bypassing FMX's normal outside-click dismissal.
+  Popup := GCapture;
+  Result := CanReceive(Popup) and (Popup.Kind = TWlWindowKind.Popup) and
+    InputAllowed(Self) and ((Self <> Popup) or
+    not RectF(0, 0, Popup.Width, Popup.Height).Contains(Client));
+  if Result then
+    Popup.DoPopupDone; // This may destroy the popup and run a nested event loop.
 end;
 
 procedure TFmuxWindow.DoTouch(Event: TWlTouchEvent; Id: Integer; const Client: TPointF);
@@ -626,6 +726,18 @@ var
 begin
   if (GDispatching = 0) and (GGeneratedButtons = 0) then
     GGeneratedWindow := nil;
+  // The compositor keeps its implicit grab. Redirect events it delivers
+  // on our other surfaces, preserving FMX's virtual screen coordinates.
+  if (GCapture <> nil) and not CanReceive(GCapture) then
+    GCapture := nil;
+  if (GCapture <> nil) and (GCapture <> Self) and (AEvent <> TWlPointerEvent.Leave) and
+    InputAllowed(Self) then
+  begin
+    FInput.Leave;
+    P := GCapture.ScreenToClient(ClientToScreen(PointF(AX, AY)));
+    GCapture.DoPointer(AEvent, P.X, P.Y, AState, AWheelDelta);
+    Exit;
+  end;
   if (AEvent = TWlPointerEvent.Move) and InputAllowed(Self) and
     (AState and (FMUX_STATE_LEFT or FMUX_STATE_RIGHT or FMUX_STATE_MIDDLE) = 0) then
     FInput.Hover(PointF(AX, AY))
@@ -639,7 +751,8 @@ begin
     TWlPointerEvent.Move:
       FCreate.Motion(FCreate.Data, TFmuxMotionKind.Move, P.X, P.Y, AState);
     TWlPointerEvent.Down:
-      FCreate.Motion(FCreate.Data, TFmuxMotionKind.Down, P.X, P.Y, AState);
+      if not (FCreate.Popup and HandlePopupMenuPress(P)) then
+        FCreate.Motion(FCreate.Data, TFmuxMotionKind.Down, P.X, P.Y, AState);
     TWlPointerEvent.Up:
       FCreate.Motion(FCreate.Data, TFmuxMotionKind.Up, P.X, P.Y, AState);
     TWlPointerEvent.Wheel:
@@ -663,7 +776,7 @@ begin
   FInput.Leave;
   if not InputAllowed(Self) or not Assigned(FCreate.Key) then
     Exit;
-  if (AEvent = TWlKeyEvent.Down) and HandleWaylandMenuKey(Form, AKey, AChar, FmuxStateToShiftState(AState)) then
+  if (AEvent = TWlKeyEvent.Down) and HandleMainMenuKey(Form, AKey, AChar, FmuxStateToShiftState(AState)) then
     Exit;
   FCreate.Key(FCreate.Data, TFmuxKeyKind(Ord(AEvent)), AKey, AChar, AState);
 end;
@@ -1198,6 +1311,7 @@ begin
   W.FReportedHeight := W.Height;
   WlLog(TWlLogLevel.Debug, 'CreateWindow %p "%s" popup %s %.0f,%.0f %.0fx%.0f', [Pointer(W), W.Title,
       BoolToStr(CreateStruct.Popup, True), CreateStruct.X, CreateStruct.Y, CreateStruct.Width, CreateStruct.Height]);
+  RegisterMenuWindow(W, CreateStruct);
   Result := W;
 end;
 
@@ -1209,14 +1323,14 @@ begin
   W := Win(Wnd);
   if W = nil then
     Exit;
-  if GGeneratedWindow = W then
-  begin
-    GGeneratedWindow := nil;
-    GGeneratedButtons := 0;
-  end;
+  ForgetInput(W);
+  if GWindowStack <> nil then
+    GWindowStack.Remove(W);
   if W = Disp.KeyboardWindow then
     GGeneratedMods := 0;
+  W.FReadback := nil;
   W.FInput.Detach;
+  UnregisterMenuWindow(W);
   if GMainWindow = W then
     GMainWindow := nil;
   if GModalStack <> nil then
@@ -1309,20 +1423,31 @@ begin
     if W.FCreate.StayOnTop and (W.Parent = nil) and (GMainWindow <> W) then
       W.Parent := GMainWindow;
     W.Show;
+    if (Win(W) <> nil) and W.Visible then
+      StackWindow(W, True);
   end
   else
+  begin
+    ForgetInput(W);
+    if GWindowStack <> nil then
+      GWindowStack.Remove(W);
     W.Hide;
+  end;
 end;
 
 procedure WlSetWindowState(Wnd: Pointer; AState: TFmuxWindowState); cdecl;
 begin
-  if Wnd <> nil then
-    Win(Wnd).SetState(TWlWindowState(Ord(AState)));
+  var W := Win(Wnd);
+  if W = nil then
+    Exit;
+  if AState = TFmuxWindowState.Minimized then
+    ForgetInput(W);
+  W.SetState(TWlWindowState(Ord(AState)));
 end;
 
 procedure WlSetWindowTitle(Wnd: Pointer; Title: PChar); cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Win(Wnd).SetTitle(Title);
 end;
 
@@ -1334,7 +1459,7 @@ var
   Pixels: TArray<Cardinal>;
   N, Y: Integer;
 begin
-  if Wnd = nil then
+  if Win(Wnd) = nil then
     Exit;
   if (Data = nil) or (Size <= 0) then
   begin
@@ -1385,25 +1510,50 @@ begin
 end;
 
 procedure WlActivateWindow(Wnd: Pointer); cdecl;
+var
+  W: TFmuxWindow;
 begin
-  // Wayland clients cannot raise or focus windows themselves: an xdg-activation token tied to the last input event.
-  if Wnd <> nil then
-    Win(Wnd).Activate;
-end;
-
-procedure WlWindowBringToFront(Wnd: Pointer); cdecl;
-begin
-  if Wnd <> nil then
-    Win(Wnd).Activate;
+  W := Win(Wnd);
+  if (W = nil) or not W.Visible then
+    Exit;
+  if not InputAllowed(W) then
+    W := GModalStack.Last;
+  if (W = nil) or not W.Visible then
+    Exit;
+  StackWindow(W, True);
+  W.Activate;
 end;
 
 procedure WlWindowSendToBack(Wnd: Pointer); cdecl;
+var
+  W, Next: TFmuxWindow;
+  I: Integer;
 begin
+  W := Win(Wnd);
+  if not CanReceive(W) or (W.Kind = TWlWindowKind.Popup) or
+    ((GModalStack <> nil) and (GModalStack.Count > 0)) then
+    Exit;
+  StackWindow(W, False);
+  W.CancelActivation;
+  // xdg-shell has no lower request. Only ask to activate another own
+  // window when this one actually holds focus, never hide or unmap it.
+  if not W.Activated and (Disp.KeyboardWindow <> W) then
+    Exit;
+  for I := GWindowStack.Count - 1 downto 0 do
+  begin
+    Next := GWindowStack[I];
+    if (Next <> W) and CanReceive(Next) and (Next.Kind = TWlWindowKind.Toplevel) and
+      (StackLayer(Next) >= StackLayer(W)) then
+    begin
+      Next.Activate;
+      Break;
+    end;
+  end;
 end;
 
 procedure WlGetClientSize(Wnd: Pointer; var R: TPointF); cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     R := PointF(Win(Wnd).Width, Win(Wnd).Height)
   else
     R := PointF(0, 0);
@@ -1414,7 +1564,7 @@ var
   W: TFmuxWindow;
   OldW, OldH: Integer;
 begin
-  if Wnd = nil then
+  if Win(Wnd) = nil then
     Exit;
   WlLog(TWlLogLevel.Debug, 'SetClientSize %p %.0fx%.0f', [Wnd, R.X, R.Y]);
   W := Win(Wnd);
@@ -1440,7 +1590,7 @@ end;
 
 procedure WlSetWindowRect(Wnd: Pointer; R: TRectF); cdecl;
 begin
-  if Wnd = nil then
+  if Win(Wnd) = nil then
     Exit;
   WlLog(TWlLogLevel.Debug, 'SetWindowRect %p %.0f,%.0f %.0fx%.0f', [Wnd, R.Left, R.Top, R.Width, R.Height]);
   Win(Wnd).SetWindowRect(R);
@@ -1448,19 +1598,19 @@ end;
 
 procedure WlInvalidateRect(Wnd: Pointer; R: TRectF); cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Win(Wnd).Invalidate(R);
 end;
 
 procedure WlProcessUpdates(Wnd: Pointer); cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Win(Wnd).PaintNow;
 end;
 
 function WlClientToScreen(Wnd: Pointer; Point: TPointF): TPointF; cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Result := Win(Wnd).ClientToScreen(Point)
   else
     Result := Point;
@@ -1468,7 +1618,7 @@ end;
 
 function WlScreenToClient(Wnd: Pointer; Point: TPointF): TPointF; cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Result := Win(Wnd).ScreenToClient(Point)
   else
     Result := Point;
@@ -1476,7 +1626,7 @@ end;
 
 function WlGetWindowScale(Wnd: Pointer): Single; cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Result := Win(Wnd).Scale
   else
     Result := 1;
@@ -1484,28 +1634,32 @@ end;
 
 function WlGetWindowFullScreen(Wnd: Pointer): Boolean; cdecl;
 begin
-  Result := (Wnd <> nil) and Win(Wnd).FullScreen;
+  Result := (Win(Wnd) <> nil) and Win(Wnd).FullScreen;
 end;
 
 procedure WlSetWindowFullScreen(Wnd: Pointer; AValue: Boolean); cdecl;
 begin
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Win(Wnd).SetFullScreen(AValue);
 end;
 
 procedure WlSetCapture(Wnd: Pointer); cdecl;
 begin
-  // Wayland grabs the pointer implicitly while a button is held: the window keeps getting the events.
+  var W := Win(Wnd);
+  if CanReceive(W) then
+    GCapture := W;
 end;
 
 procedure WlReleaseCapture(Wnd: Pointer); cdecl;
 begin
+  if GCapture = Wnd then
+    GCapture := nil;
 end;
 
 function WlGetWindowNativeHandle(Wnd: Pointer): Pointer; cdecl;
 begin
   // Not a GtkWindow: the wl_surface (see also IFireLinuxNativeWindow).
-  if Wnd <> nil then
+  if Win(Wnd) <> nil then
     Result := Win(Wnd).Surface
   else
     Result := nil;
@@ -1530,6 +1684,9 @@ begin
       W.Parent := GMainWindow;
     W.SetTransientParent;
   end;
+  GCapture := nil;
+  GGeneratedWindow := nil;
+  GGeneratedButtons := 0;
   GModalStack.Add(W);
   try
     R := 0;
@@ -1567,6 +1724,7 @@ function WlGetScreenScale: Single; cdecl;
 var
   O: TWlOutput;
 begin
+  InstallDefault3D;
   O := Disp.PrimaryOutput;
   if O <> nil then
     Result := O.Scale
@@ -1587,7 +1745,10 @@ begin
     DisplayInfo.BoundsRect := Rect(0, 0, 1920, 1080)
   else
     DisplayInfo.BoundsRect := Outs[Index].LogicalBounds;
-  DisplayInfo.WorkareaRect := DisplayInfo.BoundsRect;
+  if Length(Outs) = 0 then
+    DisplayInfo.WorkareaRect := DisplayInfo.BoundsRect
+  else
+    DisplayInfo.WorkareaRect := Outs[Index].Workarea;
 end;
 
 function WlGetDisplayFromPoint(Point: TPoint): Integer; cdecl;
@@ -1596,10 +1757,22 @@ var
   I: Integer;
 begin
   Outs := Disp.OrderedOutputs;
+  Result := 0;
+  var Best := High(Int64);
   for I := 0 to High(Outs) do
-    if Outs[I].LogicalBounds.Contains(Point) then
+  begin
+    var R := Outs[I].LogicalBounds;
+    if R.Contains(Point) then
       Exit(I);
-  Result := -1;
+    var DX: Int64 := Max(0, Max(R.Left - Point.X, Point.X - R.Right + 1));
+    var DY: Int64 := Max(0, Max(R.Top - Point.Y, Point.Y - R.Bottom + 1));
+    var Distance := DX * DX + DY * DY;
+    if Distance < Best then
+    begin
+      Best := Distance;
+      Result := I;
+    end;
+  end;
 end;
 
 function WlGetDisplayFromWindow(Wnd: Pointer): Integer; cdecl;
@@ -1609,7 +1782,7 @@ var
   I: Integer;
 begin
   Result := 0;
-  if Wnd = nil then
+  if Win(Wnd) = nil then
     Exit;
   Outs := Disp.OrderedOutputs;
   O := Win(Wnd).CurrentOutput;
@@ -1737,6 +1910,9 @@ begin
   if GDialogParents = nil then
     GDialogParents := TList<TFmuxWindow>.Create;
   W := DialogOwner;
+  GCapture := nil;
+  GGeneratedWindow := nil;
+  GGeneratedButtons := 0;
   GModalStack.Add(nil);
   Handle := '';
   if W <> nil then
@@ -1788,6 +1964,8 @@ begin
   W := Win(Wnd);
   if (W = nil) or not Disp.Windows.Contains(W) or W.ExternalPresentation then
     Exit;
+  if W.FDirectFrame and W.Mapped then
+    Exit(CaptureForm3D(W.FCreate, W.FReadback));
   Buf := W.LastFrame;
   if Buf <> nil then
     Result := CopyFrame(Buf.Width, Buf.Height, Buf.Data);
@@ -1889,13 +2067,15 @@ var
 
   function Usable(A: TWlWindow): Boolean;
   begin
-    Result := (A <> nil) and Disp.Windows.Contains(A) and (A is TFmuxWindow) and A.Visible and InputAllowed(A);
+    Result := (A is TFmuxWindow) and CanReceive(TFmuxWindow(A));
   end;
 
 begin
   Result := nil;
   if GDesktopBusy then
     Exit;
+  if not Keyboard and CanReceive(GCapture) then
+    Exit(GCapture);
   if not Keyboard and (GGeneratedButtons <> 0) then
   begin
     if Usable(GGeneratedWindow) then
@@ -1907,9 +2087,11 @@ begin
     Exit(TFmuxWindow(W));
   if Keyboard and Usable(GGeneratedWindow) then
     Exit(GGeneratedWindow);
-  for I := Disp.Windows.Count - 1 downto 0 do
+  if GWindowStack = nil then
+    Exit;
+  for I := GWindowStack.Count - 1 downto 0 do
   begin
-    W := Disp.Windows[I];
+    W := GWindowStack[I];
     if Usable(W) and (Keyboard or RectF(0, 0, W.Width, W.Height).Contains(W.ScreenToClient(P))) then
       Exit(TFmuxWindow(W));
   end;
@@ -1926,6 +2108,11 @@ begin
   if (W = nil) or not Assigned(W.FCreate.Motion) then
     Exit;
   Client := W.ScreenToClient(P);
+  if (Kind = TWlPointerEvent.Down) and W.DismissOutsidePopup(Client) then
+  begin
+    GGeneratedDismissButtons := GGeneratedDismissButtons or Bit;
+    Exit(True);
+  end;
   GGeneratedWindow := W;
   GGeneratedPoint := P;
   State := Disp.ModState or GGeneratedMods;
@@ -1965,7 +2152,15 @@ begin
   if N = 0 then
     Exit(False);
   if Down then
-    Result := LocalPointer(TWlPointerEvent.Down, WlGetMousePos, Bits[N], 0)
+  begin
+    GGeneratedDismissButtons := GGeneratedDismissButtons and not Bits[N];
+    Result := LocalPointer(TWlPointerEvent.Down, WlGetMousePos, Bits[N], 0);
+  end
+  else if GGeneratedDismissButtons and Bits[N] <> 0 then
+  begin
+    GGeneratedDismissButtons := GGeneratedDismissButtons and not Bits[N];
+    Result := True;
+  end
   else
     Result := (GGeneratedButtons and Bits[N] <> 0) and
       LocalPointer(TWlPointerEvent.Up, WlGetMousePos, Bits[N], 0);
@@ -2392,7 +2587,7 @@ end;
 
 procedure WlImeEnterControl(Wnd: Pointer; StartProc, ChangedProc, CommitProc: TFmuxImeCommitProc; Rect: TRect; Data: Pointer); cdecl;
 begin
-  if Wnd = nil then
+  if Win(Wnd) = nil then
     Exit;
   CancelImeComposition;
   GImeWindow := Win(Wnd);
@@ -2463,8 +2658,8 @@ begin
   FMUX.Api.FmuxSetWindowTitle := WlSetWindowTitle;
   FMUX.Api.FmuxSetWindowIcon := WlSetWindowIcon; // partial: compositor icon requires xdg-toplevel-icon-v1
   FMUX.Api.FmuxActivateWindow := WlActivateWindow; // partial: xdg-activation request (compositor decides)
-  FMUX.Api.FmuxWindowBringToFront := WlWindowBringToFront; // partial: xdg-activation request (compositor decides)
-  FMUX.Api.FmuxWindowSendToBack := WlWindowSendToBack; // partial: no-op on Wayland
+  FMUX.Api.FmuxWindowBringToFront := WlActivateWindow; // partial: xdg-activation request (compositor decides)
+  FMUX.Api.FmuxWindowSendToBack := WlWindowSendToBack;
   FMUX.Api.FmuxGetClientSize := WlGetClientSize;
   FMUX.Api.FmuxSetClientSize := WlSetClientSize;
   FMUX.Api.FmuxGetWindowRect := WlGetWindowRect;
@@ -2476,15 +2671,15 @@ begin
   FMUX.Api.FmuxGetWindowScale := WlGetWindowScale;
   FMUX.Api.FmuxGetWindowFullScreen := WlGetWindowFullScreen;
   FMUX.Api.FmuxSetWindowFullScreen := WlSetWindowFullScreen;
-  FMUX.Api.FmuxSetCapture := WlSetCapture; // partial: Wayland's implicit grab
-  FMUX.Api.FmuxReleaseCapture := WlReleaseCapture; // partial: Wayland's implicit grab
+  FMUX.Api.FmuxSetCapture := WlSetCapture;
+  FMUX.Api.FmuxReleaseCapture := WlReleaseCapture;
   FMUX.Api.FmuxGetWindowNativeHandle := WlGetWindowNativeHandle; // partial: returns the wl_surface
   FMUX.Api.FmuxGetWindowNativeDrawingHandle := WlGetWindowNativeHandle; // partial: returns the wl_surface
   FMUX.Api.FmuxShowModal := WlShowModal;
 
   FMUX.Api.FmuxGetScreenSize := WlGetScreenSize;
   FMUX.Api.FmuxGetScreenScale := WlGetScreenScale;
-  FMUX.Api.FmuxGetDisplayInfo := WlGetDisplayInfo; // partial: work area = whole output
+  FMUX.Api.FmuxGetDisplayInfo := WlGetDisplayInfo;
   FMUX.Api.FmuxGetDisplayFromWindow := WlGetDisplayFromWindow;
   FMUX.Api.FmuxGetDisplayFromPoint := WlGetDisplayFromPoint;
   FMUX.Api.FmuxGetMousePos := WlGetMousePos; // partial: last position over an own window
@@ -2520,6 +2715,7 @@ finalization
   GDragService := nil;
   FreeAndNil(GDialogParents);
   FreeAndNil(GModalStack);
+  FreeAndNil(GWindowStack);
   ShutdownOpenGL;
   WlDisconnect;
 

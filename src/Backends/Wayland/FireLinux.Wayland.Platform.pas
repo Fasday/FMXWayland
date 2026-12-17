@@ -17,6 +17,7 @@ uses
   FireLinux.Wayland.Protocol.XdgDecorationUnstableV1,
   FireLinux.Wayland.Protocol.Viewporter,
   FireLinux.Wayland.Protocol.FractionalScaleV1,
+  FireLinux.Wayland.Protocol.XdgOutputV1,
   FireLinux.Wayland.Protocol.CursorShapeV1,
   FireLinux.Wayland.Protocol.XdgActivationV1,
   FireLinux.Wayland.Protocol.XdgForeignUnstableV2, FireLinux.Xkb,
@@ -86,6 +87,9 @@ type
   private
     FDisplay: TWlDisplay;
     FOutput: Pwl_output;
+    FXdgOutput: Pwl_proxy;
+    FPendingBounds, FLogicalBounds: TRect;
+    FHintGeometry, FWorkarea: TRect;
     FGlobalName: UInt32;
     FX: Integer;
     FY: Integer;
@@ -101,12 +105,14 @@ type
     FName: string;
     FDescription: string;
     function GetLogicalBounds: TRect;
+    function GetWorkarea: TRect;
   public
     destructor Destroy; override;
     property Output: Pwl_output read FOutput;
     property GlobalName: UInt32 read FGlobalName;
-    /// <summary>Position and size in logical pixels (mode size / scale).</summary>
+    /// <summary>Compositor layout, falling back to the rotated mode divided by scale.</summary>
     property LogicalBounds: TRect read GetLogicalBounds;
+    property Workarea: TRect read GetWorkarea;
     property Scale: Integer read FScale;
     property ModeWidth: Integer read FModeWidth;
     property ModeHeight: Integer read FModeHeight;
@@ -164,6 +170,7 @@ type
     FConfigured: Boolean;
     FMapped: Boolean;
     FDirty: TRectF;
+    FDeferredPaintAt: Int64;
     FFullDamage: Boolean;
     FState: TWlWindowState;
     FFullScreen: Boolean;
@@ -194,6 +201,8 @@ type
     FGeometryW: Integer;
     FGeometryH: Integer;
     FActivationToken: Pxdg_activation_token_v1;
+    FPendingHint, FWorkareaHint: TSize;
+    FHintReceived, FHintReady: Boolean;
     // Where a popup asked to be (relative to the parent's window geometry), for diagnostics.
     FPopupAskX: Integer;
     FPopupAskY: Integer;
@@ -226,6 +235,8 @@ type
     FShownOnce: Boolean;
     procedure ApplySizeHints;
     procedure ApplyIcon;
+    function FullscreenOutput: Pwl_output;
+    procedure ApplyWorkareaHint;
     function PrefersClientDecorations: Boolean;
     procedure CreateToplevelRole;
     procedure DestroyExport;
@@ -262,12 +273,14 @@ type
     /// commits next, even a frame of the size before, applies with the state of the configure acknowledged.</summary>
     procedure ApplySurfaceState;
   protected
+    property DeferredPaintAt: Int64 read FDeferredPaintAt write FDeferredPaintAt;
     property FullDamage: Boolean read FFullDamage write FFullDamage;
     function ButtonVisible(const Part: TWlDecoPart): Boolean;
     function DecoPartAt(const AX, AY: Single): TWlDecoPart;
     procedure DoDecorationChanged(const OldInsets: TRect); virtual;
     /// <summary>Paint ADirty (logical coordinates) into AFrame; set AFrame.Drawn when the frame was drawn.</summary>
     procedure DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF); virtual;
+    function DirectFormEnabled: Boolean; virtual;
     /// <summary>The compositor changed the size (Width/Height are already the new ones).</summary>
     procedure DoResized; virtual;
     /// <summary>The compositor placed a popup elsewhere than requested (Origin is already the new one).</summary>
@@ -280,6 +293,8 @@ type
     procedure DoCloseRequest; virtual;
     /// <summary>The compositor dismissed a popup.</summary>
     procedure DoPopupDone; virtual;
+    // A client-side popup grab may receive events on another surface.
+    function DismissOutsidePopup(const Client: TPointF): Boolean; virtual;
     procedure DoTouch(Event: TWlTouchEvent; Id: Integer; const Client: TPointF); virtual;
     /// <summary>Pointer event at (AX, AY) in logical window coordinates; AState = WL_STATE_* bits; AWheelDelta in
     /// 1/120 of a notch, positive = away from the user (scroll up), for Wheel.</summary>
@@ -322,6 +337,7 @@ type
     /// <summary>Asks the compositor to activate (raise and focus) the window, with an xdg-activation token tied to the
     /// last input event; nothing happens without xdg_activation_v1 (the compositor may refuse anyway).</summary>
     procedure Activate;
+    procedure CancelActivation;
     /// <summary>Exports a shown toplevel with xdg-foreign (zxdg_exporter_v2) so that another client (a portal's
     /// dialog) can make its window a child of it; returns the handle, or '' when the compositor lacks xdg-foreign.
     /// Each call that returned a handle needs an UnexportToplevel.</summary>
@@ -470,6 +486,9 @@ type
     FDecorationManager: Pzxdg_decoration_manager_v1;
     FIconManager: Pxdg_toplevel_icon_manager_v1;
     FActivation: Pxdg_activation_v1;
+    FStartupToken: UTF8String;
+    FActivationSource: TWlWindow;
+    FActivationSerial: UInt32;
     FExporter: Pzxdg_exporter_v2;
     FTextInputManager: Pzwp_text_input_manager_v3;
     FTextInputManagerName: UInt32;
@@ -483,6 +502,10 @@ type
     FTextCancel: TProc;
     FGlobals: TStringList;
     FOutputs: TObjectList<TWlOutput>;
+    FXdgOutputManager: Pwl_proxy;
+    FXdgOutputManagerName: UInt32;
+    FLayoutDirty, FScaleDirty: Boolean;
+    FOnLayoutChanged: TProc;
     FWindows: TList<TWlWindow>;
     FWakeFd: Integer;
     FWakeProc: TProc;
@@ -504,6 +527,7 @@ type
     FPointerPos: TPointF;
     FPointerSerial: UInt32;
     FButtons: Integer;
+    FDismissButtons: Integer;
     FAxisValue: Double;
     FAxisDiscrete: Integer;
     FAxis120: Integer;
@@ -659,6 +683,7 @@ type
     property FractionalScaleManager: Pwp_fractional_scale_manager_v1 read FFractionalScaleManager;
     property DecorationManager: Pzxdg_decoration_manager_v1 read FDecorationManager;
     property Outputs: TObjectList<TWlOutput> read FOutputs;
+    property OnLayoutChanged: TProc read FOnLayoutChanged write FOnLayoutChanged;
     property Windows: TList<TWlWindow> read FWindows;
     property PointerWindow: TWlWindow read FPointerWindow;
     property KeyboardWindow: TWlWindow read FKeyboardWindow;
@@ -691,7 +716,7 @@ implementation
 
 uses
   System.Math, System.UITypes, Posix.Unistd, Posix.SysMman, Posix.Errno,
-  Posix.Fcntl, FireLinux.Posix, FireLinux.Log, FireLinux.Keys;
+  Posix.Fcntl, Posix.Stdlib, FireLinux.Posix, FireLinux.Log, FireLinux.Keys;
 
 var
   GDisplay: TWlDisplay = nil;
@@ -778,9 +803,47 @@ var
   O: TWlOutput;
 begin
   O := TWlOutput(AData);
+  O.FDisplay.FLayoutDirty := True;
   WlLog(TWlLogLevel.Debug, 'output %s "%s %s": %dx%d+%d+%d scale %d', [O.FName, O.FMake, O.FModel, O.FModeWidth,
       O.FModeHeight, O.FX, O.FY, O.FScale]);
 end;
+
+procedure XdgPosition(Data: Pointer; Output: Pwl_proxy; X, Y: Int32); cdecl;
+begin
+  TWlOutput(Data).FPendingBounds.SetLocation(X, Y);
+end;
+
+procedure XdgSize(Data: Pointer; Output: Pwl_proxy; Width, Height: Int32); cdecl;
+begin
+  TWlOutput(Data).FPendingBounds.Width := Width;
+  TWlOutput(Data).FPendingBounds.Height := Height;
+end;
+
+procedure XdgDone(Data: Pointer; Output: Pwl_proxy); cdecl;
+var
+  O: TWlOutput;
+begin
+  O := TWlOutput(Data);
+  if not O.FPendingBounds.IsEmpty and (O.FLogicalBounds <> O.FPendingBounds) then
+  begin
+    O.FLogicalBounds := O.FPendingBounds;
+    O.FDisplay.FLayoutDirty := True;
+  end;
+end;
+
+procedure XdgName(Data: Pointer; Output: Pwl_proxy; Text: PAnsiChar); cdecl;
+begin
+  TWlOutput(Data).FName := Utf8ToStr(Text);
+end;
+
+procedure XdgDescription(Data: Pointer; Output: Pwl_proxy; Text: PAnsiChar); cdecl;
+begin
+  TWlOutput(Data).FDescription := Utf8ToStr(Text);
+end;
+
+const
+  CXdgOutputListener: TXdgOutputListener = (Position: XdgPosition; Size: XdgSize; Done: XdgDone;
+      Name: XdgName; Description: XdgDescription);
 
 procedure OutputScale(AData: Pointer; AWlOutput: Pwl_output; AFactor: Int32); cdecl;
 begin
@@ -841,7 +904,7 @@ begin
   W := TWlWindow(AData);
   if not W.FEnteredOutputs.Contains(AOutput) then
     W.FEnteredOutputs.Add(AOutput);
-  W.UpdateScale;
+  W.FDisplay.FScaleDirty := True;
 end;
 
 procedure SurfaceLeave(AData: Pointer; AWlSurface: Pwl_surface; AOutput: Pwl_output); cdecl;
@@ -850,7 +913,7 @@ var
 begin
   W := TWlWindow(AData);
   W.FEnteredOutputs.Remove(AOutput);
-  W.UpdateScale;
+  W.FDisplay.FScaleDirty := True;
 end;
 
 procedure SurfacePreferredBufferScale(AData: Pointer; AWlSurface: Pwl_surface; AFactor: Int32); cdecl;
@@ -859,7 +922,7 @@ var
 begin
   W := TWlWindow(AData);
   W.FPreferredIntScale := Max(1, AFactor);
-  W.UpdateScale;
+  W.FDisplay.FScaleDirty := True;
 end;
 
 procedure SurfacePreferredBufferTransform(AData: Pointer; AWlSurface: Pwl_surface; ATransform: UInt32); cdecl;
@@ -929,6 +992,8 @@ const
 
 procedure ToplevelConfigureBounds(AData: Pointer; AXdgToplevel: Pxdg_toplevel; AWidth, AHeight: Int32); cdecl;
 begin
+  TWlWindow(AData).FPendingHint := TSize.Create(AWidth, AHeight);
+  TWlWindow(AData).FHintReceived := True;
 end;
 
 procedure ToplevelWmCapabilities(AData: Pointer; AXdgToplevel: Pxdg_toplevel; ACapabilities: Pwl_array); cdecl;
@@ -1067,7 +1132,7 @@ var
 begin
   W := TWlWindow(AData);
   W.FFractionalScale := AScale / 120;
-  W.UpdateScale;
+  W.FDisplay.FScaleDirty := True;
 end;
 
 const
@@ -1080,9 +1145,9 @@ begin
   W := TWlWindow(AData);
   if W.FActivationToken = AXdgActivationTokenV1 then
   begin
-    WlLog(TWlLogLevel.Debug, 'activate "%s" with token %s', [W.FTitle, Utf8ToStr(AToken)]);
-    xdg_activation_v1_activate(W.FDisplay.FActivation, AToken, W.FSurface);
     W.FActivationToken := nil;
+    if W.FVisible and (W.FToplevel <> nil) and (AToken <> nil) and (AToken^ <> #0) then
+      xdg_activation_v1_activate(W.FDisplay.FActivation, AToken, W.FSurface);
   end;
   xdg_activation_token_v1_destroy(AXdgActivationTokenV1);
 end;
@@ -1138,7 +1203,11 @@ begin
   W := D.WindowFromSurface(Surface);
   if (W = nil) or not W.FVisible or (Surface <> W.FSurface) or D.FContacts.ContainsKey(Id) then
     Exit;
+  if W.DismissOutsidePopup(PointF(wl_fixed_to_double(X), wl_fixed_to_double(Y))) then
+    Exit;
   D.FContacts.Add(Id, W);
+  D.FActivationSource := W;
+  D.FActivationSerial := Serial;
   D.FLastInputWindow := W;
   D.FLastInputSerial := Serial;
   if D.FOwnLocal then
@@ -1308,9 +1377,28 @@ begin
   D.FLastInputSerial := ASerial;
   if D.FOwnLocal then
     D.ClipboardWriteFormats(D.FOwnClipboard);
+  // Consume both halves of an outside click, including on decorations.
+  // Never reuse its serial for a grab or count it towards a double click.
+  if AState = WL_POINTER_BUTTON_STATE_PRESSED then
+  begin
+    D.FDismissButtons := D.FDismissButtons and not Bit;
+    if (W <> nil) and W.DismissOutsidePopup(D.FPointerPos) then
+    begin
+      D.FDismissButtons := D.FDismissButtons or Bit;
+      D.FLastClickButton := 0;
+      Exit;
+    end;
+  end
+  else if D.FDismissButtons and Bit <> 0 then
+  begin
+    D.FDismissButtons := D.FDismissButtons and not Bit;
+    Exit;
+  end;
   // Before the window hears of it: a press handler may start a move (IFireLinuxWindowFrame.BeginMove) with it.
   if AState = WL_POINTER_BUTTON_STATE_PRESSED then
   begin
+    D.FActivationSource := W;
+    D.FActivationSerial := ASerial;
     D.FPressButtons := D.FPressButtons or Bit;
     D.FPressSerial := ASerial;
     D.FPressWindow := W;
@@ -1474,13 +1562,16 @@ begin
     D.ClipboardWriteFormats(D.FOwnClipboard);
   PreviousWindow := D.FPopupInputWindow;
   PreviousSerial := D.FPopupInputSerial;
-  D.FPopupInputWindow := nil;
-  D.FPopupInputSerial := 0;
   if AState = WL_KEYBOARD_KEY_STATE_PRESSED then
   begin
-    D.FPopupInputWindow := D.FKeyboardWindow;
-    D.FPopupInputSerial := ASerial;
+    D.FActivationSource := D.FKeyboardWindow;
+    D.FActivationSerial := ASerial;
   end;
+  // Keep keyboard focus on the owner. Weston immediately dismisses a
+  // popup that requests a pointer grab with a keyboard serial. Do not
+  // inherit a pointer serial from an enclosing menu loop either.
+  D.FPopupInputWindow := nil;
+  D.FPopupInputSerial := 0;
   try
     D.HandleKey(AKey, AState = WL_KEYBOARD_KEY_STATE_PRESSED);
   finally
@@ -1798,6 +1889,7 @@ end;
 
 destructor TWlOutput.Destroy;
 begin
+  DestroyXdgProxy(FXdgOutput);
   if FOutput <> nil then
   begin
     if wl_output_get_version(FOutput) >= WL_OUTPUT_RELEASE_SINCE_VERSION then
@@ -1813,13 +1905,29 @@ var
   W, H, S: Integer;
 begin
   S := Max(1, FScale);
-  W := FModeWidth div S;
-  H := FModeHeight div S;
-  // 90 and 270 degree transforms (odd values) swap the sides.
+  // Odd transforms swap the mode axes. xdg-output is already rotated.
   if Odd(FTransform) then
-    Result := Rect(FX, FY, FX + H, FY + W)
+  begin
+    W := FModeHeight;
+    H := FModeWidth;
+  end
   else
-    Result := Rect(FX, FY, FX + W, FY + H);
+  begin
+    W := FModeWidth;
+    H := FModeHeight;
+  end;
+  if FLogicalBounds.IsEmpty then
+    Exit(Rect(FX, FY, FX + W div S, FY + H div S));
+  Result := FLogicalBounds;
+  // Some compositors (including Mutter in physical layout mode) advertise
+  // an unscaled desktop but configure toplevels in surface units. Preserve
+  // the compositor origin and expose the usable FMX size for fullscreen.
+  if (S > 1) and (Result.Width = W) and (Result.Height = H) and
+    (FDisplay.FFractionalScaleManager = nil) then
+  begin
+    Result.Width := W div S;
+    Result.Height := H div S;
+  end;
 end;
 
 { TWlDataOffer }
@@ -1900,8 +2008,6 @@ begin
     FDisplay.RemoveWindow(Self);
     if FFrameCallback <> nil then
       wl_callback_destroy(FFrameCallback);
-    if FActivationToken <> nil then
-      xdg_activation_token_v1_destroy(FActivationToken);
     DisableCsd;
     DestroyRole;
     if FViewport <> nil then
@@ -1936,6 +2042,11 @@ procedure TWlWindow.DoMoved;
 begin
 end;
 
+function TWlWindow.DirectFormEnabled: Boolean;
+begin
+  Result := False;
+end;
+
 procedure TWlWindow.DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF);
 begin
 end;
@@ -1950,6 +2061,11 @@ end;
 
 procedure TWlWindow.DoPopupDone;
 begin
+end;
+
+function TWlWindow.DismissOutsidePopup(const Client: TPointF): Boolean;
+begin
+  Result := False;
 end;
 
 procedure TWlWindow.DoResized;
@@ -2001,7 +2117,9 @@ begin
             NewInt := Max(NewInt, O.FScale);
     if NewInt = 0 then
     begin
-      O := FDisplay.PrimaryOutput;
+      O := CurrentOutput;
+      if O = nil then
+        O := FDisplay.PrimaryOutput;
       if O <> nil then
         NewInt := O.FScale;
     end;
@@ -2281,6 +2399,7 @@ procedure TWlWindow.Minimize;
 begin
   if (FToplevel = nil) or not FVisible or not FCanMinimize then
     Exit;
+  CancelActivation;
   xdg_toplevel_set_minimized(FToplevel);
   FDisplay.Flush;
   // Wayland does not tell about minimized windows: the state is the request's.
@@ -2845,6 +2964,9 @@ end;
 
 procedure TWlWindow.DestroyRole;
 begin
+  CancelActivation;
+  FHintReceived := False;
+  FHintReady := False;
   DestroyExport;
   DestroyPopupRole;
   if FDecoration <> nil then
@@ -2876,19 +2998,38 @@ begin
   xdg_toplevel_set_parent(FToplevel, P);
 end;
 
-procedure TWlWindow.Activate;
+procedure TWlWindow.CancelActivation;
 begin
-  // Not when the compositor says the window is active already: FMX asks again for the window it is told about.
+  if FActivationToken <> nil then
+  begin
+    xdg_activation_token_v1_destroy(FActivationToken);
+    FActivationToken := nil;
+  end;
+end;
+
+procedure TWlWindow.Activate;
+var
+  Source: TWlWindow;
+  AppId: UTF8String;
+begin
   if (FDisplay.FActivation = nil) or (FToplevel = nil) or not FVisible or (FActivationToken <> nil) or
-    FActivated then
+    (FActivated and (FState <> TWlWindowState.Minimized)) then
     Exit;
-  WlLog(TWlLogLevel.Debug, 'activation token for "%s" (serial %d)', [FTitle, FDisplay.FLastInputSerial]);
   FActivationToken := xdg_activation_v1_get_activation_token(FDisplay.FActivation);
+  if FActivationToken = nil then
+    Exit;
   xdg_activation_token_v1_add_listener(FActivationToken, @CActivationTokenListener, Self);
-  if (FDisplay.FSeat <> nil) and (FDisplay.FLastInputSerial <> 0) then
-    xdg_activation_token_v1_set_serial(FActivationToken, FDisplay.FLastInputSerial, FDisplay.FSeat);
-  if FDisplay.FKeyboardWindow <> nil then
-    xdg_activation_token_v1_set_surface(FActivationToken, FDisplay.FKeyboardWindow.FSurface);
+  Source := FDisplay.FActivationSource;
+  if (Source <> nil) and Source.Visible and (FDisplay.FSeat <> nil) and (FDisplay.FActivationSerial <> 0) then
+  begin
+    xdg_activation_token_v1_set_serial(FActivationToken, FDisplay.FActivationSerial, FDisplay.FSeat);
+    xdg_activation_token_v1_set_surface(FActivationToken, Source.FSurface);
+  end;
+  AppId := UTF8String(FAppId);
+  if AppId = '' then
+    AppId := UTF8String(FDisplay.FAppId);
+  if AppId <> '' then
+    xdg_activation_token_v1_set_app_id(FActivationToken, PAnsiChar(AppId));
   xdg_activation_token_v1_commit(FActivationToken);
   FDisplay.Flush;
 end;
@@ -2986,7 +3127,7 @@ begin
     if (FState = TWlWindowState.Maximized) and FCanMaximize then
       xdg_toplevel_set_maximized(FToplevel);
     if FFullScreen and FCanFullscreen then
-      xdg_toplevel_set_fullscreen(FToplevel, nil);
+      xdg_toplevel_set_fullscreen(FToplevel, FullscreenOutput);
     if (FState = TWlWindowState.Minimized) and FCanMinimize then
       xdg_toplevel_set_minimized(FToplevel);
   end;
@@ -3022,6 +3163,12 @@ procedure TWlWindow.ParentMapped;
 var
   W: TWlWindow;
 begin
+  if (FKind = TWlWindowKind.Toplevel) and (FDisplay.FStartupToken <> '') and
+    (FDisplay.FActivation <> nil) and (FState <> TWlWindowState.Minimized) then
+  begin
+    xdg_activation_v1_activate(FDisplay.FActivation, PAnsiChar(FDisplay.FStartupToken), FSurface);
+    FDisplay.FStartupToken := '';
+  end;
   for W in FDisplay.FWindows.ToArray do
     if (W.FParent = Self) and W.FVisible and FDisplay.FWindows.Contains(W) then
     begin
@@ -3052,6 +3199,10 @@ begin
     Exit;
   end;
   FVisible := False;
+  FActivated := False;
+  if FDisplay.FActivationSource = Self then
+    FDisplay.FActivationSource := nil;
+  FEnteredOutputs.Clear;
   FConfigured := False;
   FMapped := False;
   if FFrameCallback <> nil then
@@ -3098,6 +3249,13 @@ begin
     WlLog(TWlLogLevel.Debug, 'configure "%s": %dx%d maximized %s fullscreen %s activated %s (now %dx%d)', [FTitle,
         FPendingWidth, FPendingHeight, BoolToStr(FPendingMaximized, True), BoolToStr(FPendingFullScreen, True),
         BoolToStr(FPendingActivated, True), FWidth, FHeight]);
+  if FHintReceived then
+  begin
+    FHintReceived := False;
+    FWorkareaHint := FPendingHint;
+    FHintReady := True;
+    FDisplay.FScaleDirty := True;
+  end;
   WasConfigured := FConfigured;
   FConfigured := True;
   SizeChanged := False;
@@ -3182,15 +3340,32 @@ begin
       end;
       FDisplay.Flush;
     end;
+    Display := FDisplay;
     // The state first: FMX's OnResize of a maximized form sees wsMaximized.
     if StateChanged then
+    begin
       DoStateChanged(FState);
+      if not Display.FWindows.Contains(Self) or not FConfigured then
+        Exit;
+    end;
     if SizeChanged or (FCsd and StateChanged) or DecoSwitched then
+    begin
       DoResized;
+      if not Display.FWindows.Contains(Self) or not FConfigured then
+        Exit;
+    end;
     if ActivationChanged then
+    begin
       DoActivate(FActivated);
+      if not Display.FWindows.Contains(Self) or not FConfigured then
+        Exit;
+    end;
     if FrameChanged then
+    begin
       DoFrameChanged;
+      if not Display.FWindows.Contains(Self) or not FConfigured then
+        Exit;
+    end;
   end
   else if (FPopup <> nil) and FPopupGeometryPending then
   begin
@@ -3232,7 +3407,8 @@ end;
 function TWlWindow.NeedsPaint(const ANow: Int64): Boolean;
 begin
   // A frame callback that does not come (the compositor does not show the window) must not stop painting forever.
-  Result := FVisible and FConfigured and (not FDirty.IsEmpty or (FCsd and FDecoDirty and FMapped)) and
+  Result := FVisible and FConfigured and (not FDirty.IsEmpty or
+    ((FDeferredPaintAt <> 0) and (ANow >= FDeferredPaintAt)) or (FCsd and FDecoDirty and FMapped)) and
     ((FFrameCallback = nil) or (ANow - FFrameRequestedAt > 1000));
 end;
 
@@ -3264,6 +3440,7 @@ end;
 procedure TWlWindow.PaintNow;
 var
   Buf: TWlBuffer;
+  WasLastFrame: Boolean;
   Frame: TRasterFrame;
   Dirty: TRectF;
   BW, BH: Integer;
@@ -3272,7 +3449,7 @@ var
 begin
   if not (FVisible and FConfigured) then
     Exit;
-  if FDirty.IsEmpty then
+  if FDirty.IsEmpty and ((FDeferredPaintAt = 0) or (MonotonicMs < FDeferredPaintAt)) then
   begin
     // Only the decorations changed (hover, activation): they apply with a commit of the window's surface.
     if FCsd and FDecoDirty and FMapped then
@@ -3305,11 +3482,46 @@ begin
     end;
     Exit;
   end;
+  if DirectFormEnabled then
+  begin
+    // Native WSI/EGL commits this surface. Arrange geometry and pacing
+    // before that commit without ever attaching an empty wl_shm frame.
+    FDirty := TRectF.Empty;
+    FLastFrame := nil;
+    ApplySurfaceState;
+    if FFrameCallback = nil then
+    begin
+      FFrameCallback := wl_surface_frame(FSurface);
+      wl_callback_add_listener(FFrameCallback, @CFrameListener, Self);
+      FFrameRequestedAt := MonotonicMs;
+    end;
+    Frame.NativeDisplay := FDisplay.Display;
+    Frame.NativeWindow := FSurface;
+    var Owner := FDisplay;
+    DoPaint(@Frame, Dirty);
+    if not Owner.Windows.Contains(Self) or not FVisible then
+      Exit;
+    if not Frame.Drawn then
+    begin
+      if FFrameCallback <> nil then
+        wl_callback_destroy(FFrameCallback);
+      FFrameCallback := nil;
+      InvalidateAll;
+    end
+    else if not FMapped then
+    begin
+      FMapped := True;
+      ParentMapped;
+    end;
+    Exit;
+  end;
   Buf := AcquireBuffer(BW, BH);
   if Buf = nil then
     Exit; // all buffers are with the compositor: paint when one comes back
   FDirty := TRectF.Empty;
-  if FLastFrame = Buf then
+  FDeferredPaintAt := 0;
+  WasLastFrame := FLastFrame = Buf;
+  if WasLastFrame then
     FLastFrame := nil;
   Frame.Bits := Buf.Data;
   Frame.Stride := Buf.Stride;
@@ -3318,7 +3530,12 @@ begin
     Exit;
   ApplySurfaceState;
   if not Frame.Drawn then
+  begin
+    // A queued GPU transfer has not touched the previous pixels.
+    if WasLastFrame and (FDeferredPaintAt <> 0) then
+      FLastFrame := Buf;
     Exit;
+  end;
   FLastFrame := Buf;
   wl_surface_attach(FSurface, Buf.Buffer, 0, 0);
   if FFullDamage then
@@ -3501,11 +3718,27 @@ begin
         xdg_toplevel_set_maximized(FToplevel);
     TWlWindowState.Minimized:
       begin
+        CancelActivation;
         xdg_toplevel_set_minimized(FToplevel);
         FState := TWlWindowState.Minimized;
       end;
   end;
   FDisplay.Flush;
+end;
+
+function TWlWindow.FullscreenOutput: Pwl_output;
+var
+  O: TWlOutput;
+begin
+  O := CurrentOutput;
+  if O <> nil then
+    Exit(O.Output);
+  // Before the first enter event use the monitor requested by the form.
+  if not FMapped then
+    for O in FDisplay.FOutputs do
+      if O.LogicalBounds.Contains(FOrigin.Round) then
+        Exit(O.Output);
+  Result := nil;
 end;
 
 procedure TWlWindow.SetFullScreen(const AValue: Boolean);
@@ -3525,7 +3758,7 @@ begin
     ApplySizeHints;
     if not FExternalPresentation then
       wl_surface_commit(FSurface);
-    xdg_toplevel_set_fullscreen(FToplevel, nil);
+    xdg_toplevel_set_fullscreen(FToplevel, FullscreenOutput);
   end
   else
   begin
@@ -3649,10 +3882,14 @@ function TWlWindow.CurrentOutput: TWlOutput;
 var
   O: TWlOutput;
 begin
-  if FEnteredOutputs.Count > 0 then
+  // Wayland has no global toplevel coordinates. Prefer the last entered
+  // output while the surface straddles monitors. Popups can map before enter.
+  for var I := FEnteredOutputs.Count - 1 downto 0 do
     for O in FDisplay.FOutputs do
-      if O.FOutput = FEnteredOutputs[0] then
+      if O.FOutput = FEnteredOutputs[I] then
         Exit(O);
+  if (FPopup <> nil) and (FParent <> nil) then
+    Exit(FParent.CurrentOutput);
   Result := nil;
 end;
 
@@ -3740,6 +3977,7 @@ begin
     if FCursorTheme <> nil then
       wl_cursor_theme_destroy(FCursorTheme);
     FOutputs.Clear;
+    DestroyXdgProxy(FXdgOutputManager);
     wl_display_flush(FDisplay);
     wl_display_disconnect(FDisplay);
     FDisplay := nil;
@@ -3781,6 +4019,9 @@ begin
   wl_display_roundtrip(FDisplay);
   wl_display_roundtrip(FDisplay);
   CheckConnection;
+  FStartupToken := UTF8String(GetEnvironmentVariable('XDG_ACTIVATION_TOKEN'));
+  if FStartupToken <> '' then
+    unsetenv('XDG_ACTIVATION_TOKEN');
   WlLog(TWlLogLevel.Debug, 'connected; globals: %s', [GlobalsText]);
 end;
 
@@ -3886,6 +4127,16 @@ begin
     O.FOutput := wl_registry_bind(FRegistry, AName, @wl_output_interface, Min(AVersion, 4));
     wl_output_add_listener(O.FOutput, @COutputListener, O);
     FOutputs.Add(O);
+    if FXdgOutputManager <> nil then
+      O.FXdgOutput := BindXdgOutput(FXdgOutputManager, O.FOutput, @CXdgOutputListener, O);
+    FLayoutDirty := True;
+  end
+  else if AInterface = 'zxdg_output_manager_v1' then
+  begin
+    FXdgOutputManagerName := AName;
+    FXdgOutputManager := wl_registry_bind(FRegistry, AName, @zxdg_output_manager_v1_interface, Min(AVersion, 2));
+    for O in FOutputs do
+      O.FXdgOutput := BindXdgOutput(FXdgOutputManager, O.FOutput, @CXdgOutputListener, O);
   end
   else if AInterface = 'wl_data_device_manager' then
     FDataDeviceManager := wl_registry_bind(FRegistry, AName, @wl_data_device_manager_interface, Min(AVersion, 3))
@@ -3930,6 +4181,18 @@ var
   I: Integer;
   W: TWlWindow;
 begin
+  if AName = FXdgOutputManagerName then
+  begin
+    for var O in FOutputs do
+    begin
+      DestroyXdgProxy(O.FXdgOutput);
+      O.FLogicalBounds := TRect.Empty;
+      O.FPendingBounds := TRect.Empty;
+    end;
+    DestroyXdgProxy(FXdgOutputManager);
+    FXdgOutputManagerName := 0;
+    FLayoutDirty := True;
+  end;
   if (FTextInputManager <> nil) and (AName = FTextInputManagerName) then
   begin
     if FTextInput <> nil then
@@ -3981,6 +4244,7 @@ begin
       for W in FWindows do
         W.FEnteredOutputs.Remove(FOutputs[I].FOutput);
       FOutputs.Delete(I);
+      FLayoutDirty := True;
     end;
 end;
 
@@ -4151,11 +4415,17 @@ end;
 function TWlDisplay.NextTimerDue: Int64;
 var
   T: TWlTimer;
+  W: TWlWindow;
 begin
   Result := -1;
   for T in FTimers.Values do
     if (Result < 0) or (T.FDue < Result) then
       Result := T.FDue;
+  // Poll pending GPU transfers only while the surface can accept another frame.
+  for W in FWindows do
+    if W.FVisible and W.FConfigured and (W.FFrameCallback = nil) and (W.FDeferredPaintAt <> 0) and
+      ((Result < 0) or (W.FDeferredPaintAt < Result)) then
+      Result := W.FDeferredPaintAt;
 end;
 
 function TWlDisplay.RunTimers: Boolean;
@@ -4200,12 +4470,64 @@ begin
     end;
 end;
 
+function TWlOutput.GetWorkarea: TRect;
+begin
+  Result := LogicalBounds;
+  if (FHintGeometry = Result) and not FWorkarea.IsEmpty then
+    Result := FWorkarea;
+end;
+
+procedure TWlWindow.ApplyWorkareaHint;
+var
+  O: TWlOutput;
+  R: TRect;
+begin
+  // Apply the hint only after the configure and the matching surface enter.
+  // xdg-shell provides the available size, but no panel position.
+  if not FHintReady or (FEnteredOutputs.Count = 0) then
+    Exit;
+  FHintReady := False;
+  if FEnteredOutputs.Count <> 1 then
+    Exit;
+  O := CurrentOutput;
+  if O = nil then
+    Exit;
+  R := O.LogicalBounds;
+  if (FWorkareaHint.cx > 0) and (FWorkareaHint.cy > 0) and
+    (FWorkareaHint.cx <= R.Width) and (FWorkareaHint.cy <= R.Height) then
+  begin
+    R.Right := R.Left + FWorkareaHint.cx;
+    R.Bottom := R.Top + FWorkareaHint.cy;
+  end;
+  if R <> O.Workarea then
+    FDisplay.FLayoutDirty := True;
+  O.FHintGeometry := O.LogicalBounds;
+  O.FWorkarea := R;
+end;
+
 function TWlDisplay.PaintWindows: Boolean;
 var
   Now: Int64;
   W: TWlWindow;
 begin
   Result := False;
+  if FScaleDirty or FLayoutDirty then
+    for W in FWindows do
+      if W.FHintReady then
+        W.ApplyWorkareaHint;
+  // Coalesce leave/enter and preferred-scale events from the same dispatch.
+  // FMX callbacks may destroy windows or recursively pump the event loop.
+  if FLayoutDirty or FScaleDirty then
+  begin
+    var LayoutChanged := FLayoutDirty;
+    FLayoutDirty := False;
+    FScaleDirty := False;
+    if LayoutChanged and Assigned(FOnLayoutChanged) then
+      FOnLayoutChanged();
+    for W in FWindows.ToArray do
+      if FWindows.Contains(W) then
+        W.UpdateScale;
+  end;
   Now := MonotonicMs;
   for W in FWindows.ToArray do
     if FWindows.Contains(W) and W.NeedsPaint(Now) then
@@ -4377,6 +4699,8 @@ begin
     if FTextInput <> nil then
       FTextInput.KeyboardFocus(nil);
   end;
+  if FActivationSource = AWindow then
+    FActivationSource := nil;
   if FLastInputWindow = AWindow then
     FLastInputWindow := nil;
   if FLastClickWindow = AWindow then
@@ -4392,7 +4716,7 @@ var
   O: TWlOutput;
 begin
   for O in FOutputs do
-    if (O.FX = 0) and (O.FY = 0) then
+    if O.LogicalBounds.Contains(Point(0, 0)) then
       Exit(O);
   if FOutputs.Count > 0 then
     Result := FOutputs[0]
@@ -4884,7 +5208,8 @@ begin
   if APressed then
   begin
     FLastInputWindow := W;
-    DeliverKeyDown(AKey);
+    // A key-down can open a synchronous menu. Arm repeat first so the
+    // release or focus loss in that nested event loop can cancel it.
     if (FRepeatRate > 0) and (FKeyboardWindow <> nil) and (xkb_keymap_key_repeats(FXkbKeymap, AKey + 8) <> 0) then
     begin
       StopKeyRepeat;
@@ -4902,6 +5227,7 @@ begin
           DeliverKeyDown(FRepeatKey);
         end);
     end;
+    DeliverKeyDown(AKey);
   end
   else
   begin

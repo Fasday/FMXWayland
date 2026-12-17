@@ -129,14 +129,19 @@ begin
     Exit;
   if Query(Display, 'XInputExtension', @Opcode, @Event, @Error) = 0 then
     Exit;
-  Req := GetRequest(Display, Opcode, 8);
-  if Req = nil then
-    Exit;
-  Req.Minor := XIQueryVersion;
-  Req.Version := 2;
-  Req.Revision := 2;
-  if (Reply(Display, R, 0, 1) = 0) or (R.Version <> 2) or (R.Revision < 2) then
-    Exit;
+  LockWire(Display);
+  try
+    Req := GetRequest(Display, Opcode, 8);
+    if Req = nil then
+      Exit;
+    Req.Minor := XIQueryVersion;
+    Req.Version := 2;
+    Req.Revision := 2;
+    if (Reply(Display, R, 0, 1) = 0) or (R.Version <> 2) or (R.Revision < 2) then
+      Exit;
+  finally
+    UnlockWire(Display);
+  end;
   RegisterCookie(Display, Opcode, @Decode);
   FOpcode := Opcode;
 end;
@@ -147,16 +152,21 @@ var
 begin
   if FOpcode = 0 then
     Exit;
-  Req := GetRequest(Display, FOpcode, SizeOf(TRequest));
-  if Req = nil then
-    Exit;
-  Req.Minor := XISelectEvents;
-  Req.Window := Window;
-  Req.Count := 1;
-  Req.Pad := 0;
-  Req.Device := AllMasterDevices;
-  Req.MaskWords := 1;
-  Req.Mask := (1 shl TouchBegin) or (1 shl TouchUpdate) or (1 shl TouchEnd);
+  LockWire(Display);
+  try
+    Req := GetRequest(Display, FOpcode, SizeOf(TRequest));
+    if Req = nil then
+      Exit;
+    Req.Minor := XISelectEvents;
+    Req.Window := Window;
+    Req.Count := 1;
+    Req.Pad := 0;
+    Req.Device := AllMasterDevices;
+    Req.MaskWords := 1;
+    Req.Mask := (1 shl TouchBegin) or (1 shl TouchUpdate) or (1 shl TouchEnd);
+  finally
+    UnlockWire(Display);
+  end;
 end;
 
 function TXTouch.Read(Display: Pointer; var E: TXEvent; out Contact: TXContact): Boolean;

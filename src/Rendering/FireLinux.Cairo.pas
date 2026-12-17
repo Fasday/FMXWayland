@@ -54,7 +54,9 @@ implementation
 
 uses
   System.Classes, System.UITypes, System.Math, System.Generics.Collections,
-  FMUX.Api, FireLinux.CairoApi, FireLinux.Log;
+  FMX.Platform, FMX.Forms, FMX.Graphics, FMX.TextLayout, FMX.Canvas.Linux,
+  FMX.Types, FMX.Types3D, FMX.Canvas.GPU, FireLinux.Vulkan,
+  FireLinux.VulkanCanvas, FMUX.Api, FireLinux.CairoApi, FireLinux.Log;
 
 type
   /// <summary>What FmuxSave/FmuxRestore keep besides cairo's own state.</summary>
@@ -91,6 +93,12 @@ type
   /// <summary>A Pango layout and the UTF-16 -> UTF-8 index map of its text.</summary>
   TCairoText = class
     Layout: Pointer;
+    Decorated: Boolean;
+    Sprite: TBitmap;
+    SpriteColor: TAlphaColor;
+    SpriteScale: Single;
+    SpriteBounds: TRectF;
+    GroupOpacity: Single;
     Text: string;
     Utf8: UTF8String;
     /// <summary>Byte offset in Utf8 of each UTF-16 index of Text (the low surrogate of a pair has the offset of its
@@ -854,6 +862,7 @@ end;
 
 destructor TCairoText.Destroy;
 begin
+  Sprite.Free;
   if Layout <> nil then
     g_object_unref(Layout);
   inherited;
@@ -950,23 +959,181 @@ begin
   end;
 end;
 
-function CreateText(Text: PChar; var Font: TFmuxFont; Width, Height: Single; Align, Trimming: Integer; WordWrap: Boolean): Pointer; cdecl;
 const
   // TFontWeight (Thin .. UltraBlack) -> PangoWeight.
   Weights: array[0..10] of Integer = (100, 200, 300, 350, 400, 500, 600, 700, 800, 900, 1000);
+  Slants: array[0..2] of Integer = (0, PANGO_STYLE_ITALIC, PANGO_STYLE_OBLIQUE);
+
+type
+  // FMX chooses the first layout registered for an exact canvas class.
+  // Keep the native canvas implementation and give it a distinct layout key.
+  TFireLinuxCanvas = class(TLinuxCanvas);
+
+  TFireLinuxTextLayout = class(TLinuxTextLayout)
+  private
+    procedure DrawGPU(const Canvas: TCanvas);
+  protected
+    procedure DoRenderLayout; override;
+    procedure DoDrawLayout(const ACanvas: TCanvas); override;
+  end;
+
+var
+  PreviousInit: TProcedure;
+  RegisteredGPU: Boolean;
+
+threadvar
+  PendingLayout: TTextLayout;
+
+procedure InitializeCairoLayout;
+var
+  CanvasService: IFMXCanvasService;
+  WindowService: IFMXWindowService;
+begin
+  if Assigned(PreviousInit) then
+    PreviousInit;
+  // Only install for FMXLinux's built-in service. Skia and third-party
+  // canvas services register their own canvas and text layout together.
+  if TPlatformServices.Current.SupportsPlatformService(IFMXCanvasService, CanvasService) and
+    TPlatformServices.Current.SupportsPlatformService(IFMXWindowService, WindowService) and
+    ((CanvasService as TObject) = (WindowService as TObject)) then
+  begin
+    TCanvasManager.RegisterCanvas(TFireLinuxCanvas, True, True);
+    if not RegisteredGPU and SameText(GetEnvironmentVariable('FIRELINUX_CANVAS').Trim, 'vulkan') and
+      (TContextManager.DefaultContextClass = TVulkanContext) then
+    begin
+      RegisterVulkanCanvas;
+      RegisteredGPU := True;
+      TTextLayoutManager.RegisterTextLayout(TFireLinuxTextLayout, TCanvasManager.DefaultCanvas);
+      WlLog(TWlLogLevel.Debug, '2D canvas: Vulkan, Pango');
+    end;
+    TTextLayoutManager.RegisterTextLayout(TFireLinuxTextLayout, TFireLinuxCanvas);
+  end;
+end;
+
+procedure TFireLinuxTextLayout.DoRenderLayout;
+var
+  Previous: TTextLayout;
+begin
+  // The FMUX ABI passes only a single font. Supply ranges during the
+  // synchronous CreateText call, before TLinuxTextLayout caches extents.
+  if AttributesCount = 0 then
+  begin
+    inherited;
+    Exit;
+  end;
+  Previous := PendingLayout;
+  PendingLayout := Self;
+  try
+    inherited;
+  finally
+    PendingLayout := Previous;
+  end;
+end;
+
+procedure TFireLinuxTextLayout.DoDrawLayout(const ACanvas: TCanvas);
+var
+  Saved: Single;
+begin
+  if (Layout = nil) or (Opacity <= 0) then
+    Exit;
+  if ACanvas is TCustomCanvasGpu then
+  begin
+    DrawGPU(ACanvas);
+    Exit;
+  end;
+  if (AttributesCount = 0) or (Opacity >= 1) then
+  begin
+    inherited;
+    Exit;
+  end;
+  // Pango overrides Cairo's source for coloured runs. Fade the clipped
+  // layout as one group so default and attributed glyphs fade equally.
+  Saved := Opacity;
+  TCairoText(Layout).GroupOpacity := Saved;
+  Opacity := 1;
+  try
+    inherited;
+  finally
+    Opacity := Saved;
+    TCairoText(Layout).GroupOpacity := 1;
+  end;
+end;
+
+procedure SetFontDescription(Desc: Pointer; const Family: string; Size: Single; Weight, Slant: Integer);
+var
+  Name: UTF8String;
+begin
+  Name := UTF8String(Family);
+  pango_font_description_set_family(Desc, PAnsiChar(Name));
+  pango_font_description_set_absolute_size(Desc, Max(1, Size) * PANGO_SCALE);
+  pango_font_description_set_weight(Desc, Weights[EnsureRange(Weight, 0, High(Weights))]);
+  pango_font_description_set_style(Desc, Slants[EnsureRange(Slant, 0, High(Slants))]);
+end;
+
+procedure ApplyTextRanges(T: TCairoText; Attrs: Pointer; Source: TTextLayout);
+var
+  I, First, Limit: Integer;
+  Run: TTextAttributedRange;
+  Color: TAlphaColorRec;
+  Font: TFont;
+  Desc: Pointer;
+
+  procedure Put(Attr: PPangoAttribute);
+  begin
+    Attr.StartIndex := First;
+    Attr.EndIndex := Limit;
+    // Change replaces only the overlapping part of the same attribute type.
+    pango_attr_list_change(Attrs, Attr);
+  end;
+
+begin
+  for I := 0 to Source.AttributesCount - 1 do
+  begin
+    Run := Source.Attributes[I];
+    if (Run = nil) or (Run.Range.Length <= 0) then
+      Continue;
+    First := T.ByteIndex(Run.Range.Pos);
+    Limit := T.ByteIndex(Min(Int64(Run.Range.Pos) + Run.Range.Length, Int64(Length(T.Text))));
+    if Limit <= First then
+      Continue;
+    if Run.Attribute.Color <> TAlphaColorRec.Null then
+    begin
+      Color := TAlphaColorRec(Run.Attribute.Color);
+      Put(pango_attr_foreground_new(Color.R * 257, Color.G * 257, Color.B * 257));
+      Put(pango_attr_foreground_alpha_new(Color.A * 257));
+    end;
+    Font := Run.Attribute.Font;
+    if Font = nil then
+      Continue;
+    Desc := pango_font_description_new;
+    try
+      SetFontDescription(Desc, Font.Family, Font.Size, Ord(Font.StyleExt.Weight), Ord(Font.StyleExt.Slant));
+      pango_font_description_set_stretch(Desc, Ord(Font.StyleExt.Stretch));
+      Put(pango_attr_font_desc_new(Desc));
+    finally
+      pango_font_description_free(Desc);
+    end;
+    Put(pango_attr_underline_new(Ord(TFontStyle.fsUnderline in Font.StyleExt.SimpleStyle)));
+    Put(pango_attr_strikethrough_new(Ord(TFontStyle.fsStrikeout in Font.StyleExt.SimpleStyle)));
+  end;
+end;
+
+function CreateText(Text: PChar; var Font: TFmuxFont; Width, Height: Single; Align, Trimming: Integer; WordWrap: Boolean): Pointer; cdecl;
+const
   // FMX: center/leading/trailing; Pango: left/center/right.
   Alignments: array[0..2] of Integer = (PANGO_ALIGN_CENTER, PANGO_ALIGN_LEFT, PANGO_ALIGN_RIGHT);
 var
   T: TCairoText;
   Surface, Cr, Desc, Attrs, Options: Pointer;
-  Family: UTF8String;
 begin
   LoadGraphicsLibraries;
   T := TCairoText.Create;
+  T.GroupOpacity := 1;
   Surface := cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
   Cr := cairo_create(Surface);
   try
     try
+      T.Decorated := Font.Underline or Font.Strikeout or (PendingLayout <> nil);
       T.SetText(string(Text));
       T.Layout := pango_cairo_create_layout(Cr);
       // Grayscale antialiasing: subpixel (fontconfig's rgba) leaves colored fringes on transparent bitmaps, and a
@@ -981,16 +1148,7 @@ begin
       pango_layout_context_changed(T.Layout);
       Desc := pango_font_description_new;
       try
-        Family := UTF8String(string(Font.Family));
-        pango_font_description_set_family(Desc, PAnsiChar(Family));
-        pango_font_description_set_absolute_size(Desc, Max(1, Font.Size) * PANGO_SCALE);
-        pango_font_description_set_weight(Desc, Weights[EnsureRange(Font.Weight, 0, 10)]);
-        case Font.Slant of
-          1:
-            pango_font_description_set_style(Desc, PANGO_STYLE_ITALIC);
-          2:
-            pango_font_description_set_style(Desc, PANGO_STYLE_OBLIQUE);
-        end;
+        SetFontDescription(Desc, string(Font.Family), Font.Size, Font.Weight, Font.Slant);
         pango_layout_set_font_description(T.Layout, Desc);
       finally
         pango_font_description_free(Desc);
@@ -1018,6 +1176,8 @@ begin
           pango_attr_list_insert(Attrs, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
         if Font.Strikeout then
           pango_attr_list_insert(Attrs, pango_attr_strikethrough_new(1));
+        if PendingLayout <> nil then
+          ApplyTextRanges(T, Attrs, PendingLayout);
         pango_layout_set_attributes(T.Layout, Attrs);
       finally
         pango_attr_list_unref(Attrs);
@@ -1043,8 +1203,324 @@ begin
   if (Layout = nil) or C(Context).Degenerate then
     Exit;
   cairo_move_to(C(Context).Cr, X, Y);
-  pango_cairo_show_layout(C(Context).Cr, TCairoText(Layout).Layout);
+  if TCairoText(Layout).GroupOpacity < 1 then
+  begin
+    cairo_push_group(C(Context).Cr);
+    pango_cairo_show_layout(C(Context).Cr, TCairoText(Layout).Layout);
+    cairo_pop_group_to_source(C(Context).Cr);
+    cairo_paint_with_alpha(C(Context).Cr, TCairoText(Layout).GroupOpacity);
+  end
+  else
+    pango_cairo_show_layout(C(Context).Cr, TCairoText(Layout).Layout);
   cairo_new_path(C(Context).Cr);
+end;
+
+type
+  TGlyphKey = record
+    Font: Pointer;
+    Glyph: Cardinal;
+    Scale: Single;
+  end;
+
+  TGlyphTile = record
+    Bounds, Source: TRect;
+  end;
+
+  TGlyphQuad = record
+    Dest, Source: TRectF;
+  end;
+
+  // Pango supplies actual fallback fonts, shaped glyph IDs and visual order.
+  // Cache white coverage only. Tinting is done by the FMX texture shader.
+  TGlyphAtlas = class
+  private
+    const
+      Size = 1024;
+  private
+    FTexture: TTexture;
+    FTiles: TDictionary<TGlyphKey, TGlyphTile>;
+    FQuads: TArray<TGlyphQuad>;
+    FX, FY, FRow: Integer;
+    FColorFlag: Cardinal;
+    procedure Reset;
+    function FindTile(const Key: TGlyphKey; out Tile: TGlyphTile): Boolean;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Draw(Canvas: TCustomCanvasGpu; Layout: Pointer; Origin: TPointF; const Clip: TRectF; Scale: Single; Color: TAlphaColor; Opacity: Single): Boolean;
+  end;
+
+var
+  GlyphAtlas: TGlyphAtlas;
+
+constructor TGlyphAtlas.Create;
+begin
+  inherited;
+  FTiles := TDictionary<TGlyphKey, TGlyphTile>.Create;
+  // Older PangoGlyphVisAttr has only is_cluster_start. Its unused
+  // bits may contain arbitrary data, even for adjacent Latin glyphs.
+  if pango_version() >= 15000 then
+    FColorFlag := 2;
+end;
+
+procedure TGlyphAtlas.Reset;
+begin
+  // FMX may have already cleared its default context during unit shutdown.
+  TVulkanContext.FinalizeTexture(FTexture);
+  FreeAndNil(FTexture);
+  if FTiles <> nil then
+  begin
+    for var Key in FTiles.Keys do
+      g_object_unref(Key.Font);
+    FTiles.Clear;
+  end;
+  FX := 0;
+  FY := 0;
+  FRow := 0;
+end;
+
+destructor TGlyphAtlas.Destroy;
+begin
+  Reset;
+  FTiles.Free;
+  inherited;
+end;
+
+function TGlyphAtlas.FindTile(const Key: TGlyphKey; out Tile: TGlyphTile): Boolean;
+var
+  Ink: TPangoRectangle;
+  Info: TPangoGlyphInfo;
+  Glyphs: TPangoGlyphString;
+  Cluster, W, H: Integer;
+  Pixels: TBytes;
+  Context: Pointer;
+begin
+  if FTiles.TryGetValue(Key, Tile) then
+    Exit(True);
+  Tile := Default(TGlyphTile);
+  pango_font_get_glyph_extents(Key.Font, Key.Glyph, @Ink, nil);
+  if (Ink.Width > 0) and (Ink.Height > 0) then
+  begin
+    // A one-pixel ink margin plus an outer transparent border. Fractional
+    // canvas transforms can sample outside the quad with linear filtering.
+    // The border must be uploaded but excluded from the drawn rectangle.
+    Tile.Bounds := Rect(Floor(Ink.X * Key.Scale / PANGO_SCALE) - 2,
+      Floor(Ink.Y * Key.Scale / PANGO_SCALE) - 2,
+      Ceil((Ink.X + Ink.Width) * Key.Scale / PANGO_SCALE) + 2,
+      Ceil((Ink.Y + Ink.Height) * Key.Scale / PANGO_SCALE) + 2);
+    W := Tile.Bounds.Width;
+    H := Tile.Bounds.Height;
+    if (W > Size) or (H > Size) then
+      Exit(False);
+    if FX + W > Size then
+    begin
+      FX := 0;
+      Inc(FY, FRow);
+      FRow := 0;
+    end;
+    if FY + H > Size then
+    begin
+      FY := Size;
+      Exit(False);
+    end;
+    Tile.Source := Rect(FX, FY, FX + W, FY + H);
+    SetLength(Pixels, W * H * 4);
+    Context := CreateCairoFrame(@Pixels[0], W, H, W * 4, Key.Scale);
+    try
+      SetColor(Context, $FFFFFFFF);
+      cairo_move_to(C(Context).Cr, -Tile.Bounds.Left / Key.Scale, -Tile.Bounds.Top / Key.Scale);
+      Info := Default(TPangoGlyphInfo);
+      Info.Glyph := Key.Glyph;
+      Info.Flags := 1;
+      Cluster := 0;
+      Glyphs := Default(TPangoGlyphString);
+      Glyphs.Count := 1;
+      Glyphs.Space := 1;
+      Glyphs.Glyphs := @Info;
+      Glyphs.Clusters := @Cluster;
+      pango_cairo_show_glyph_string(C(Context).Cr, Key.Font, @Glyphs);
+    finally
+      DestroyCairoFrame(Context);
+    end;
+    if FTexture = nil then
+    begin
+      FTexture := TTexture.Create;
+      FTexture.PixelFormat := TPixelFormat.BGRA;
+      FTexture.SetSize(Size, Size);
+      FTexture.Style := [TTextureStyle.dynamic];
+    end;
+    TVulkanContext.UploadAtlasTile(FTexture, @Pixels[0], Tile.Source);
+    Tile.Source.Inflate(-1, -1);
+    Tile.Bounds.Inflate(-1, -1);
+    Inc(FX, W);
+    FRow := Max(FRow, H);
+  end;
+  FTiles.Add(Key, Tile);
+  g_object_ref(Key.Font);
+  Result := True;
+end;
+
+function TGlyphAtlas.Draw(Canvas: TCustomCanvasGpu; Layout: Pointer; Origin: TPointF; const Clip: TRectF; Scale: Single; Color: TAlphaColor; Opacity: Single): Boolean;
+var
+  Iter: Pointer;
+  Run: PPangoRun;
+  Logical: TPangoRectangle;
+  Key: TGlyphKey;
+  Glyph: PPangoGlyphInfo;
+  Tile: TGlyphTile;
+  X, Y, Baseline, Pen, Count: Integer;
+  Dst, Visible, Src: TRectF;
+  Tint: TAlphaColorRec;
+  Alpha: Single;
+begin
+  if (FY >= Size) or (FTiles.Count >= 8192) then
+  begin
+    // Flush FMX's batched references before replacing the entire texture.
+    // Submitted and recorded Vulkan draws hold the previous image by reference.
+    Canvas.Flush;
+    Reset;
+  end;
+  Result := False;
+  Key.Scale := Scale;
+  Count := 0;
+  Iter := pango_layout_get_iter(Layout);
+  try
+    repeat
+      Run := pango_layout_iter_get_run_readonly(Iter);
+      if Run = nil then
+        Continue;
+      Key.Font := Run.Item.Font;
+      if Key.Font = nil then
+        Exit;
+      pango_layout_iter_get_run_extents(Iter, nil, @Logical);
+      Pen := Logical.X;
+      Baseline := pango_layout_iter_get_baseline(Iter);
+      Glyph := Run.Glyphs.Glyphs;
+      for var I := 0 to Run.Glyphs.Count - 1 do
+      begin
+        Key.Glyph := Glyph.Glyph;
+        // Pango draws missing-glyph boxes and color emoji itself.
+        if ((Glyph.Flags and FColorFlag) <> 0) or ((Key.Glyph and $10000000) <> 0) then
+          Exit;
+        if not FindTile(Key, Tile) then
+          Exit;
+        if not Tile.Bounds.IsEmpty then
+        begin
+          X := Round((Pen + Glyph.XOffset) * Scale / PANGO_SCALE);
+          Y := Round((Baseline + Glyph.YOffset) * Scale / PANGO_SCALE);
+          Dst := TRectF.Create(Tile.Bounds);
+          Dst.Offset(X, Y);
+          Visible := TRectF.Intersect(Dst, Clip);
+          if not Visible.IsEmpty then
+          begin
+            Src := Visible;
+            Src.Offset(Tile.Source.Left - Dst.Left, Tile.Source.Top - Dst.Top);
+            if Count = Length(FQuads) then
+              SetLength(FQuads, Max(32, Count * 2));
+            FQuads[Count].Source := Src;
+            FQuads[Count].Dest := RectF(Visible.Left / Scale, Visible.Top / Scale,
+                Visible.Right / Scale, Visible.Bottom / Scale);
+            FQuads[Count].Dest.Offset(Origin.X, Origin.Y);
+            Inc(Count);
+          end;
+        end;
+        Inc(Pen, Glyph.Width);
+        Inc(Glyph);
+      end;
+    until pango_layout_iter_next_run(Iter) = 0;
+  finally
+    pango_layout_iter_free(Iter);
+  end;
+  // Prepare all quads before drawing so unsupported runs can fall back as a unit.
+  Tint := TAlphaColorRec(Color);
+  Alpha := Tint.A / 255 * Opacity;
+  Tint.R := Round(Tint.R * Alpha);
+  Tint.G := Round(Tint.G * Alpha);
+  Tint.B := Round(Tint.B * Alpha);
+  Tint.A := Round(255 * Alpha);
+  for var I := 0 to Count - 1 do
+    Canvas.DrawTexture(FQuads[I].Dest, FQuads[I].Source, TAlphaColor(Tint), FTexture);
+  Result := True;
+end;
+
+procedure TFireLinuxTextLayout.DrawGPU(const Canvas: TCanvas);
+var
+  T: TCairoText;
+  Ink: TPangoRectangle;
+  D: TBitmapData;
+  S, X, Y: Single;
+  B, Dest, Src: TRectF;
+  Context: Pointer;
+begin
+  T := TCairoText(Layout);
+  S := Max(1.0, Canvas.Scale);
+  X := 0;
+  Y := 0;
+  if not WordWrap and (Trimming = TTextTrimming.None) then
+    case HorizontalAlign of
+      TTextAlign.Center:
+        X := (MaxSize.X - TextWidth) / 2;
+      TTextAlign.Trailing:
+        X := MaxSize.X - TextWidth;
+    end;
+  case VerticalAlign of
+    TTextAlign.Center:
+      Y := (MaxSize.Y - TextHeight) / 2;
+    TTextAlign.Trailing:
+      Y := MaxSize.Y - TextHeight;
+  end;
+  if not T.Decorated and (TCustomCanvasGpu(Canvas).Context is TVulkanContext) then
+  begin
+    if GlyphAtlas = nil then
+      GlyphAtlas := TGlyphAtlas.Create;
+    if GlyphAtlas.Draw(TCustomCanvasGpu(Canvas), T.Layout,
+      PointF(Round((TopLeft.X + X) * S) / S, Round((TopLeft.Y + Y) * S) / S),
+      RectF(Floor(-X * S), Floor(-Y * S), Ceil((MaxSize.X - X) * S), Ceil((MaxSize.Y - Y) * S)),
+      S, Color, Opacity) then
+      Exit;
+  end;
+  // Cache only visible ink, not the often unbounded layout rectangle.
+  if (T.Sprite = nil) or (T.SpriteColor <> Color) or (T.SpriteScale <> S) then
+  begin
+    pango_layout_get_extents(T.Layout, @Ink, nil);
+    if (Ink.Width <= 0) or (Ink.Height <= 0) then
+      Exit;
+    B := RectF(Floor(Ink.X * S / PANGO_SCALE) - 1, Floor(Ink.Y * S / PANGO_SCALE) - 1,
+      Ceil((Ink.X + Ink.Width) * S / PANGO_SCALE) + 1, Ceil((Ink.Y + Ink.Height) * S / PANGO_SCALE) + 1);
+    B := TRectF.Intersect(B, RectF(Floor(-X * S), Floor(-Y * S),
+        Ceil((MaxSize.X - X) * S), Ceil((MaxSize.Y - Y) * S)));
+    if B.IsEmpty then
+      Exit;
+    FreeAndNil(T.Sprite);
+    T.Sprite := TBitmap.Create(Round(B.Width), Round(B.Height));
+    if not T.Sprite.Map(TMapAccess.Write, D) then
+    begin
+      FreeAndNil(T.Sprite);
+      Exit;
+    end;
+    try
+      FillChar(D.Data^, NativeInt(D.Pitch) * T.Sprite.Height, 0);
+      Context := CreateCairoFrame(D.Data, T.Sprite.Width, T.Sprite.Height, D.Pitch, S);
+      try
+        SetColor(Context, Color);
+        DrawText(Context, T, -B.Left / S, -B.Top / S);
+      finally
+        DestroyCairoFrame(Context);
+      end;
+    finally
+      T.Sprite.Unmap(D);
+    end;
+    T.SpriteBounds := B;
+    T.SpriteScale := S;
+    T.SpriteColor := Color;
+  end;
+  B := T.SpriteBounds;
+  Dest := RectF(B.Left / S, B.Top / S, B.Right / S, B.Bottom / S);
+  // Align the raster origin to physical pixels to avoid filtering the
+  // same glyph twice when FMX centers a label at a half-pixel position.
+  Dest.Offset(Round((TopLeft.X + X) * S) / S, Round((TopLeft.Y + Y) * S) / S);
+  Src := RectF(0, 0, T.Sprite.Width, T.Sprite.Height);
+  Canvas.DrawBitmap(T.Sprite, Src, Dest, Opacity);
 end;
 
 procedure GetTextRect(Layout: Pointer; var R: TRectF); cdecl;
@@ -1449,6 +1925,17 @@ begin
   FMUX.Api.FmuxBitmapLoad := BitmapLoad;
   FMUX.Api.FmuxBitmapSave := BitmapSave;
 end;
+
+initialization
+  PreviousInit := TProcedure(InitProc);
+  InitProc := @InitializeCairoLayout;
+
+finalization
+  FreeAndNil(GlyphAtlas);
+  if RegisteredGPU then
+    FMX.Canvas.GPU.UnregisterCanvasClasses;
+  if InitProc = @InitializeCairoLayout then
+    InitProc := @PreviousInit;
 
 end.
 

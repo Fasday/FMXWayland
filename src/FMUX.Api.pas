@@ -12,7 +12,13 @@ uses
   FMX.Types, FMX.Graphics;
 
 const
+  // Source compatibility with FMXLinux 1.82. FireLinux does not load this library.
+  ResName = 'fmux';
+  LibName = 'libfmux';
+  LibVer = '1.0dev';
+  LibRev = '$Rev: 943 $';
   FMUX_INIT_NOWAYLAND = 1;
+  FMUX_INIT_NOBROADWAY = 2;
 
 type
   TFmuxWakeMainThreadProc = procedure(); cdecl;

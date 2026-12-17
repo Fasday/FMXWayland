@@ -11,14 +11,14 @@ uses
   FMX.DialogHelper, FMUX.Api, FireLinux.Cairo, FireLinux.Log, FireLinux.OpenGL,
   FireLinux.RasterFrame, FireLinux.Dialogs, FireLinux.DialogTypes,
   FireLinux.FontManager, FireLinux.Ime, FireLinux.Shell, FireLinux.Input,
-  FireLinux.Printing;
+  FireLinux.Printing, FireLinux.Camera, FireLinux.LegacyMenus;
 
 var
   GVersionInfo: TFmuxVersionInfo;
 
 procedure SetLog(Log: TFmuxLog); cdecl;
 begin
-  // FMX passes a procedure that writes to stdout; FireLinux logs to stderr itself (FIRELINUX_LOG).
+  SetWlLogHandler(Log);
 end;
 
 procedure GetVersionInfo(var VI: TFmuxVersionInfo); cdecl;
@@ -34,6 +34,41 @@ end;
 function IsBroadway: Boolean; cdecl;
 begin
   Result := False;
+end;
+
+function HasWebViewAdapter: Boolean; cdecl;
+begin
+  // FMXLinux 1.82 reports False via Application.HandleException while
+  // streaming a form. Creating that error dialog can re-enter browser
+  // creation through TAfterCreateFormHandle before FWeb is assigned.
+  Result := True;
+end;
+
+function CreateWebViewPlaceholder(Data: Pointer; var Callbacks: TFmuxWebViewCallbacks): Pointer; cdecl;
+begin
+  // TLinuxWebBrowserService guards native calls with FWebView <> nil.
+  // Never expose a dummy pointer as an IWebKit2GTK WebKitWebView.
+  Result := nil;
+  WlLogOnce('webview-placeholder', 'TWebBrowser is a placeholder. Embedded web content is unavailable.');
+end;
+
+function HasMediaAdapter: Boolean; cdecl;
+begin
+  // FMXLinux 1.82 sends a VLC installation error to Application.HandleException
+  // on every FileName assignment if this check fails.
+  Result := True;
+end;
+
+function CreateMediaPlaceholder(FileName: PChar): Pointer; cdecl;
+begin
+  // TLinuxMedia reports Unavailable and skips playback for a nil handle.
+  Result := nil;
+  WlLogOnce('media-placeholder', 'TMediaPlayer is a placeholder. Media playback is unavailable.');
+end;
+
+procedure DestroyMediaPlaceholder(Media: Pointer); cdecl;
+begin
+  // TLinuxMedia.Destroy calls this even for a nil handle.
 end;
 
 {$REGION 'Bitmaps and the paint context'}
@@ -316,11 +351,17 @@ end;
 
 procedure AssignSharedFmuxApi;
 begin
-  FMUX.Api.FmuxSetLog := SetLog; // partial: FireLinux logs to stderr itself (FIRELINUX_LOG)
+  FMUX.Api.FmuxSetLog := SetLog;
   FMUX.Api.FmuxGetVersionInfo := GetVersionInfo;
   FMUX.Api.FmuxSetVersionInfo := SetVersionInfo;
   FMUX.Api.IsBroadway := IsBroadway;
+  FMUX.Api.FmuxIsWebViewInstalled := HasWebViewAdapter;
+  FMUX.Api.FmuxCreateWebView := CreateWebViewPlaceholder;
+  FMUX.Api.FmuxMediaInstalled := HasMediaAdapter;
+  FMUX.Api.FmuxCreateMedia := CreateMediaPlaceholder;
+  FMUX.Api.FmuxDestroyMedia := DestroyMediaPlaceholder;
   AssignInputApi;
+  AssignLegacyMenuApi;
   FMUX.Api.FmuxBitmapCreate := BitmapCreate;
   FMUX.Api.FmuxBitmapDestroy := BitmapDestroy;
   FMUX.Api.FmuxGetBitmapInfo := GetBitmapInfo;
@@ -336,6 +377,7 @@ begin
   AssignFontApi;
   AssignShellApi;
   AssignPrintingApi;
+  AssignCameraApi;
 end;
 
 end.
