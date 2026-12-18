@@ -1734,7 +1734,9 @@ var
   W: TXWindow;
   Ref: TXWindowRef;
   Budget, I: Integer;
+  Painted: Boolean;
 begin
+  Painted := False;
   Connect;
   Result := False;
   Now := MonotonicMs;
@@ -1753,7 +1755,8 @@ begin
   Fds[2].fd := GIme.IBusFd;
   Fds[2].events := POLLIN;
   Fds[2].revents := 0;
-  XFlush(GDisplay);
+  // XPending above flushes pending requests when the event queue is empty.
+  // With queued events Timeout is zero, so we never block on unsent requests.
   poll(@Fds[0], Length(Fds), Timeout);
   if Fds[0].revents and (POLLERR or POLLHUP or POLLNVAL) <> 0 then
     raise Exception.Create('FireLinux: X11 connection lost');
@@ -1841,10 +1844,14 @@ begin
     if W.PaintDelay(Now) = 0 then
     begin
       W.Paint;
+      Painted := True;
       Result := True;
     end;
   end;
-  XFlush(GDisplay);
+  // Send frames immediately. Timer and wake callbacks alone do not require
+  // a flush. A full event batch may leave XPending unable to flush next pass.
+  if Painted or (Budget = 0) then
+    XFlush(GDisplay);
 end;
 
 procedure XInit(Flags: Integer); cdecl;
@@ -1863,7 +1870,6 @@ begin
   GIdle := Idle;
   while not GQuit do
   begin
-    ProcessEvents(0);
     if Assigned(GIdle) then
       GIdle();
     if not GQuit then

@@ -174,6 +174,7 @@ type
     FFullDamage: Boolean;
     FState: TWlWindowState;
     FFullScreen: Boolean;
+    FRequestedFullScreen: Boolean; // FMX reads the property immediately after setting it.
     FActivated: Boolean;
     FPendingWidth: Integer;
     FPendingHeight: Integer;
@@ -404,7 +405,7 @@ type
     property Visible: Boolean read FVisible;
     property Mapped: Boolean read FMapped;
     property State: TWlWindowState read FState;
-    property FullScreen: Boolean read FFullScreen;
+    property FullScreen: Boolean read FRequestedFullScreen;
     property Activated: Boolean read FActivated;
     property Title: string read FTitle;
     property Borderless: Boolean read FBorderless write FBorderless;
@@ -3301,6 +3302,8 @@ begin
       FDecoDirty := True;
     DecoSwitched := FDecoSwitched;
     FDecoSwitched := False;
+    // Geometry always uses the state confirmed by the compositor.
+    FRequestedFullScreen := FPendingFullScreen;
     if FFullScreen <> FPendingFullScreen then
     begin
       FFullScreen := FPendingFullScreen;
@@ -3745,6 +3748,7 @@ procedure TWlWindow.SetFullScreen(const AValue: Boolean);
 begin
   if AValue and not FCanFullscreen then
     Exit;
+  FRequestedFullScreen := AValue;
   if (FToplevel = nil) or not FVisible then
   begin
     FFullScreen := AValue;
