@@ -194,6 +194,8 @@ begin
       end;
     end;
   end;
+  if not Assigned(Result.OnPhysicalKey) then
+    Result.OnPhysicalKey := PhysicalKey;
   if not Assigned(Result.OnLayoutChanged) then
     Result.OnLayoutChanged :=
       procedure

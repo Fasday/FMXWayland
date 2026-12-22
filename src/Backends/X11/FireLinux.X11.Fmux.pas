@@ -1507,6 +1507,8 @@ begin
           [W.ID, BoolToStr(W.CreateInfo.Popup, True), E.Any.Kind, E.Focus.Mode, E.Focus.Detail]);
         if E.Focus.Mode in [1, 2] then
           Exit; // temporary focus changes during a grab
+        if E.Any.Kind = 10 then
+          PhysicalKey(0, False);
         // Legacy Windows-backed WMs can restore native focus without publishing WM_STATE or remapping X.
         if (E.Any.Kind = 9) and (Ord(W.State) = 1) then
         begin
@@ -1796,6 +1798,13 @@ begin
     begin
       RefreshOrigins;
       RefreshFocus;
+    end;
+    // Observe physical transitions once, before XIM can consume or replay text.
+    if (E.Any.Kind in [2, 3]) and (E.Key.KeyCode > 8) then
+    begin
+      W := FindWindow(E.Any.Window);
+      if (W <> nil) and W.Visible and InputAllowed(W) then
+        PhysicalKey(E.Key.KeyCode - 8, E.Any.Kind = 2);
     end;
     if GRandR.Changed(E.Any.Kind) then
       GLayoutDirty := True

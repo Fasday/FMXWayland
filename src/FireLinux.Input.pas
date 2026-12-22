@@ -7,6 +7,15 @@ uses
   System.Types, FMUX.Api, FireLinux.RasterFrame;
 
 type
+  // UI thread. Linux evdev codes, independent of layout and IME. Code 0 resets all keys.
+  TPhysicalKeyHandler = procedure(Code: Word; Pressed: Boolean) of object;
+
+  IFireLinuxPhysicalKeyboard = interface
+    ['{ADC6279D-049F-4790-B6BA-E8189F3C0BA2}']
+    procedure Subscribe(Handler: TPhysicalKeyHandler);
+    procedure Unsubscribe(Handler: TPhysicalKeyHandler);
+  end;
+
   IWindowInput = interface
     procedure Detach;
     procedure SetRecognizer(Index: Integer; Enabled: Boolean);
@@ -24,12 +33,14 @@ function AttachInput(Wnd: Pointer; const Info: TFmuxCreateStruct): IWindowInput;
 
 procedure AssignInputApi;
 
+procedure PhysicalKey(Code: Word; Pressed: Boolean);
+
 implementation
 
 uses
   System.SysUtils, System.Math, System.UITypes, System.Generics.Collections,
-  FMX.Types, FMX.Forms, FireLinux.Menus, FireLinux.Posix, FireLinux.CairoApi,
-  FireLinux.Log;
+  FMX.Types, FMX.Forms, FMX.Platform, FireLinux.Menus, FireLinux.Posix,
+  FireLinux.CairoApi, FireLinux.Log;
 
 const
   Slop = 8;
@@ -37,6 +48,14 @@ const
   TapMs = 300;
 
 type
+  TPhysicalKeyboard = class(TInterfacedObject, IFireLinuxPhysicalKeyboard)
+    Handlers: TList<TPhysicalKeyHandler>;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Subscribe(Handler: TPhysicalKeyHandler);
+    procedure Unsubscribe(Handler: TPhysicalKeyHandler);
+  end;
+
   TContact = record
     Seq: NativeInt;
     Origin, Position: TPointF;
@@ -82,6 +101,38 @@ type
 
 var
   Windows: TDictionary<Pointer, IWindowInput>;
+  Keyboard: TPhysicalKeyboard;
+
+constructor TPhysicalKeyboard.Create;
+begin
+  inherited;
+  Handlers := TList<TPhysicalKeyHandler>.Create;
+end;
+
+destructor TPhysicalKeyboard.Destroy;
+begin
+  Keyboard := nil;
+  Handlers.Free;
+  inherited;
+end;
+
+procedure TPhysicalKeyboard.Subscribe(Handler: TPhysicalKeyHandler);
+begin
+  if Assigned(Handler) and not Handlers.Contains(Handler) then
+    Handlers.Add(Handler);
+end;
+
+procedure TPhysicalKeyboard.Unsubscribe(Handler: TPhysicalKeyHandler);
+begin
+  Handlers.Remove(Handler);
+end;
+
+procedure PhysicalKey(Code: Word; Pressed: Boolean);
+begin
+  if Keyboard <> nil then
+    for var Handler in Keyboard.Handlers do
+      Handler(Code, Pressed);
+end;
 
 function AttachInput(Wnd: Pointer; const Info: TFmuxCreateStruct): IWindowInput;
 begin
@@ -120,6 +171,11 @@ end;
 
 procedure AssignInputApi;
 begin
+  if not TPlatformServices.Current.SupportsPlatformService(IFireLinuxPhysicalKeyboard) then
+  begin
+    Keyboard := TPhysicalKeyboard.Create;
+    TPlatformServices.Current.AddPlatformService(IFireLinuxPhysicalKeyboard, Keyboard);
+  end;
   FMUX.Api.FmuxAddTooltip := AddTooltip;
   FMUX.Api.FmuxRemoveTooltip := RemoveTooltip;
   FMUX.Api.FmuxAddGestureRecognizer := AddGestureRecognizer;

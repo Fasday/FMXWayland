@@ -506,6 +506,7 @@ type
     FXdgOutputManager: Pwl_proxy;
     FXdgOutputManagerName: UInt32;
     FLayoutDirty, FScaleDirty: Boolean;
+    FOnPhysicalKey: TProc<Word, Boolean>;
     FOnLayoutChanged: TProc;
     FWindows: TList<TWlWindow>;
     FWakeFd: Integer;
@@ -684,6 +685,8 @@ type
     property FractionalScaleManager: Pwp_fractional_scale_manager_v1 read FFractionalScaleManager;
     property DecorationManager: Pzxdg_decoration_manager_v1 read FDecorationManager;
     property Outputs: TObjectList<TWlOutput> read FOutputs;
+    // Raw evdev codes before text input and repeat. Zero cancels held keys.
+    property OnPhysicalKey: TProc<Word, Boolean> read FOnPhysicalKey write FOnPhysicalKey;
     property OnLayoutChanged: TProc read FOnLayoutChanged write FOnLayoutChanged;
     property Windows: TList<TWlWindow> read FWindows;
     property PointerWindow: TWlWindow read FPointerWindow;
@@ -1546,6 +1549,8 @@ var
 begin
   D := TWlDisplay(AData);
   D.StopKeyRepeat;
+  if Assigned(D.FOnPhysicalKey) then
+    D.FOnPhysicalKey(0, False);
   D.FKeyboardWindow := nil;
   if D.FTextInput <> nil then
     D.FTextInput.KeyboardFocus(nil);
@@ -1574,6 +1579,8 @@ begin
   D.FPopupInputWindow := nil;
   D.FPopupInputSerial := 0;
   try
+    if Assigned(D.FOnPhysicalKey) and (D.FKeyboardWindow <> nil) and (AKey > 0) and (AKey <= High(Word)) then
+      D.FOnPhysicalKey(AKey, AState = WL_KEYBOARD_KEY_STATE_PRESSED);
     D.HandleKey(AKey, AState = WL_KEYBOARD_KEY_STATE_PRESSED);
   finally
     D.FPopupInputWindow := PreviousWindow;
@@ -4310,6 +4317,8 @@ begin
     else
       wl_keyboard_destroy(FKeyboard);
     FKeyboard := nil;
+    if Assigned(FOnPhysicalKey) then
+      FOnPhysicalKey(0, False);
     FKeyboardWindow := nil;
   end;
 end;
@@ -4699,6 +4708,8 @@ begin
   if FKeyboardWindow = AWindow then
   begin
     StopKeyRepeat;
+    if Assigned(FOnPhysicalKey) then
+      FOnPhysicalKey(0, False);
     FKeyboardWindow := nil;
     if FTextInput <> nil then
       FTextInput.KeyboardFocus(nil);
