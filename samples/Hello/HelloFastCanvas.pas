@@ -1,10 +1,10 @@
-unit HelloFastCanvas;
+﻿unit HelloFastCanvas;
 
 { Hello with FastCanvas (the define FASTCANVAS; tools\build.ps1 -Define FASTCANVAS -SearchPath
   <FastCanvas>\src\Canvas,<FastCanvas>\third_party\pasvulkan\src): FMX's canvas is FastCanvas on Vulkan. Its windows
-  present to their wl_surfaces through VK_KHR_wayland_surface (FastCanvas finds them through FMXWayland's
-  IFMXWaylandNativeWindow, declared there again: neither project depends on the other), its popups go through
-  FMXWayland's frames; text by Pango, geometry its own: no Skia, no GTK, no X11. Only this unit names FastCanvas. }
+  present to their wl_surfaces through VK_KHR_wayland_surface (FastCanvas finds them through FireLinux's
+  IFireLinuxNativeWindow, declared there again: neither project depends on the other), its popups go through
+  FireLinux's frames; text by Pango, geometry its own: no Skia, no GTK, no X11. Only this unit names FastCanvas. }
 
 interface
 
@@ -15,17 +15,19 @@ uses
 /// when there is no Vulkan device it can use: FMX's own canvas draws then.</summary>
 function InstallHelloFastCanvas(out AReason: string): Boolean;
 /// <summary>A line about FastCanvas for the log: the device, its Vulkan version, the surface extensions.</summary>
+
 function HelloFastCanvasInfo: string;
 /// <summary>The frame FastCanvas presented last in the form's window, as a top-down 32-bit BMP at AFileName (the
-/// frame dump the tests look at: FMXWayland has no pixels of a window that a canvas presents itself); a line for the
+/// frame dump the tests look at: FireLinux has no pixels of a window that a canvas presents itself); a line for the
 /// log.</summary>
+
 function SaveHelloFastCanvasFrame(const AForm: TCommonCustomForm; const AFileName: string): string;
 
 implementation
 
 uses
-  System.SysUtils, System.Classes, System.Math, FastCanvas.Device, FastCanvas.DeviceVk, FastCanvas.Canvas,
-  FastCanvas.Context3DVk;
+  System.SysUtils, System.Classes, System.Math, FastCanvas.Device,
+  FastCanvas.DeviceVk, FastCanvas.Canvas, FastCanvas.Context3DVk;
 
 function InstallHelloFastCanvas(out AReason: string): Boolean;
 begin
@@ -61,7 +63,7 @@ begin
   if V.XlibSurfaces then
     Surfaces := Surfaces + ' VK_KHR_xlib_surface';
   Result := Format('Vulkan device "%s", Vulkan %s, surfaces%s, 3D context %s', [V.DeviceName,
-    FastVulkanVersionText(V.ApiVersion), Surfaces, BoolToStr(TFastContext3DVk.Valid, True)]);
+      FastVulkanVersionText(V.ApiVersion), Surfaces, BoolToStr(TFastContext3DVk.Valid, True)]);
 end;
 
 function SaveHelloFastCanvasFrame(const AForm: TCommonCustomForm; const AFileName: string): string;
@@ -124,3 +126,4 @@ begin
 end;
 
 end.
+

@@ -1,0 +1,301 @@
+object FireLinuxPrintDialog: TFireLinuxPrintDialog
+  Left = 0
+  Top = 0
+  BorderStyle = Single
+  Caption = 'Print'
+  ClientHeight = 388
+  ClientWidth = 490
+  Position = ScreenCenter
+  FormFactor.Width = 320
+  FormFactor.Height = 480
+  FormFactor.Devices = [Desktop, iPhone, iPad]
+  DesignerMasterStyle = 0
+  object LayoutContent: TLayout
+    Align = Client
+    Padding.Left = 16.000000000000000000
+    Padding.Top = 16.000000000000000000
+    Padding.Right = 16.000000000000000000
+    Padding.Bottom = 16.000000000000000000
+    Size.Width = 490.000000000000000000
+    Size.Height = 388.000000000000000000
+    Size.PlatformDefault = False
+    TabOrder = 0
+    object LayoutPrinter: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 16.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelPrinter: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Printer'
+      end
+      object ComboBoxPrinter: TComboBox
+        Align = Client
+        Size.Width = 328.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        OnChange = PrinterChange
+      end
+    end
+    object LayoutPaper: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 56.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelPaper: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Paper'
+      end
+      object ComboBoxPaper: TComboBox
+        Align = Client
+        Size.Width = 328.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+    end
+    object LayoutOrientation: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 96.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelOrientation: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Orientation'
+      end
+      object ComboBoxOrientation: TComboBox
+        Align = Client
+        Size.Width = 328.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+    end
+    object LayoutRange: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 136.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelRange: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Pages'
+      end
+      object ComboBoxRange: TComboBox
+        Align = Client
+        Size.Width = 328.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        OnChange = RangeChange
+      end
+    end
+    object LayoutPages: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 176.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelPages: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'From'
+      end
+      object EditFrom: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Left
+        Position.X = 130.000000000000000000
+        Size.Width = 111.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+      object LabelTo: TLabel
+        Align = Left
+        Margins.Left = 12.000000000000000000
+        Position.X = 253.000000000000000000
+        Size.Width = 78.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'To'
+      end
+      object EditTo: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Client
+        Size.Width = 127.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+    end
+    object LayoutCopies: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 216.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelCopies: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Copies'
+      end
+      object EditCopies: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Left
+        Position.X = 130.000000000000000000
+        Size.Width = 111.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+      object CheckBoxCollate: TCheckBox
+        Align = Client
+        Margins.Left = 12.000000000000000000
+        Size.Width = 205.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Collate'
+      end
+    end
+    object LayoutHorizontal: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 256.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelHorizontal: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Left (mm)'
+      end
+      object EditLeft: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Left
+        Position.X = 130.000000000000000000
+        Size.Width = 111.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+      object LabelRight: TLabel
+        Align = Left
+        Margins.Left = 12.000000000000000000
+        Position.X = 253.000000000000000000
+        Size.Width = 78.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Right'
+      end
+      object EditRight: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Client
+        Size.Width = 127.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+    end
+    object LayoutVertical: TLayout
+      Align = Top
+      Margins.Bottom = 8.000000000000000000
+      Position.X = 16.000000000000000000
+      Position.Y = 296.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 32.000000000000000000
+      Size.PlatformDefault = False
+      object LabelVertical: TLabel
+        Align = Left
+        Size.Width = 130.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Top (mm)'
+      end
+      object EditTop: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Left
+        Position.X = 130.000000000000000000
+        Size.Width = 111.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+      object LabelBottom: TLabel
+        Align = Left
+        Margins.Left = 12.000000000000000000
+        Position.X = 253.000000000000000000
+        Size.Width = 78.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Bottom'
+      end
+      object EditBottom: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Client
+        Size.Width = 127.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+      end
+    end
+    object LayoutActions: TLayout
+      Align = Bottom
+      Position.X = 16.000000000000000000
+      Position.Y = 338.000000000000000000
+      Size.Width = 458.000000000000000000
+      Size.Height = 34.000000000000000000
+      Size.PlatformDefault = False
+      object ButtonAccept: TButton
+        Align = Right
+        Default = True
+        Position.X = 348.000000000000000000
+        Size.Width = 110.000000000000000000
+        Size.Height = 34.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Print'
+        OnClick = AcceptClick
+      end
+      object ButtonCancel: TButton
+        Align = Right
+        Cancel = True
+        ModalResult = 2
+        Margins.Right = 8.000000000000000000
+        Position.X = 230.000000000000000000
+        Size.Width = 110.000000000000000000
+        Size.Height = 34.000000000000000000
+        Size.PlatformDefault = False
+        Text = 'Cancel'
+      end
+    end
+    object LabelStatus: TLabel
+      Align = Client
+      Size.Width = 458.000000000000000000
+      Size.Height = 2.000000000000000000
+      Size.PlatformDefault = False
+    end
+  end
+end

@@ -1,12 +1,13 @@
-# Generated at build time from the local Delphi installation (Embarcadero's interface section): never commit
-FMUX.Api.pas
+# Copies left by the previous FMUX build step
+!/src/FMUX.Api.pas
 gen/
 
-# Build output (tools\build.ps1 puts it on D:\Work\FMXWayland-build by default)
+# Build output
 bin/
 dcu/
 out/
 *.res
+!/src/FMX.Filter.res
 
 # Delphi compiler / IDE artifacts
 *.dcu
@@ -26,7 +27,7 @@ __history/
 __recovery/
 *.~*
 
-# Screenshots and frame dumps of test runs (only the ones in docs/ are committed)
+# Screenshots and frame dumps of test runs
 shots/
 
 # Local X11 test authentication files
@@ -39,3 +40,7 @@ Thumbs.db
 desktop.ini
 .vs/
 .vscode/
+/samples/Hello/Linux64/*
+*.dsv
+/codex-work/*
+/tests/*
